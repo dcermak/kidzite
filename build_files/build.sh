@@ -51,6 +51,8 @@ fi
 # also delete the bazaar gnome shell extension
 rm -rf /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io
 
+# waydroid is gone, no point in keeping this one around
+rm /usr/share/applications/waydroid-container-restart.desktop
 
 # Safety net: stop the build if anything the update system needs has gone
 for p in bootc rpm-ostree podman flatpak gnome-shell gdm; do
