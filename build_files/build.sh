@@ -53,7 +53,7 @@ rm -rf /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io
 
 
 # Safety net: stop the build if anything the update system needs has gone
-for p in bootc rpm-ostree podman flatpak; do
+for p in bootc rpm-ostree podman flatpak gnome-shell gdm; do
     if ! rpm -q "$p" >/dev/null 2>&1; then
         echo "ERROR: $p is missing after package removal; check the dnf5 remove output above" >&2
         exit 1
