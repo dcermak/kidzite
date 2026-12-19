@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600" width="600" height="600" role="img" aria-label="ben box logo">
+  <defs>
+    
+    <linearGradient id="bazzite-grad" gradientUnits="userSpaceOnUse" x1="145" y1="60" x2="455" y2="405">
+      <stop offset="0%" stop-color="#2DA3F0" />
+      <stop offset="48%" stop-color="#6366E0" />
+      <stop offset="100%" stop-color="#923AE7" />
+    </linearGradient>
+
+    
+    <linearGradient id="box-grad" gradientUnits="userSpaceOnUse" x1="320" y1="445" x2="558" y2="551">
+      <stop offset="0%" stop-color="#33A3F1" />
+      <stop offset="100%" stop-color="#4679F3" />
+    </linearGradient>
+
+    
+    <mask id="hex-cutout">
+      <rect x="0" y="0" width="600" height="600" fill="#FFFFFF" />
+      
+      <rect x="190.5" y="50" width="72.5" height="205" rx="18" fill="#000000" />
+      
+      <circle cx="277.5" cy="251" r="95" fill="#000000" />
+    </mask>
+
+    
+    <mask id="b-cutout">
+      <rect x="0" y="0" width="600" height="600" fill="#FFFFFF" />
+      
+      <rect x="200.5" y="190.5" width="53" height="121" rx="14" fill="#000000" />
+      <rect x="166.5" y="224.5" width="121" height="53" rx="14" fill="#000000" />
+      
+      <rect x="165" y="251" width="62" height="90" fill="#000000" />
+    </mask>
+
+    
+    <mask id="dpad-arrows">
+      <rect x="0" y="0" width="600" height="600" fill="#FFFFFF" />
+      
+      <polygon points="227,207 218,221 236,221" fill="#000000" />
+      
+      <polygon points="227,295 218,281 236,281" fill="#000000" />
+      
+      <polygon points="183,251 197,242 197,260" fill="#000000" />
+      
+      <polygon points="271,251 257,242 257,260" fill="#000000" />
+    </mask>
+  </defs>
+
+  
+  <g fill="none" stroke="url(#bazzite-grad)" stroke-width="20" stroke-linejoin="round" mask="url(#hex-cutout)">
+    
+    <path d="M 280.95 63
+             Q 300 52 319.05 63
+             L 435.15 130
+             Q 454.2 141 454.2 163
+             L 454.2 297
+             Q 454.2 319 435.15 330
+             L 319.05 397
+             Q 300 408 280.95 397
+             L 164.85 330
+             Q 145.8 319 145.8 297
+             L 145.8 163
+             Q 145.8 141 164.85 130 Z" />
+    
+    <line x1="150" y1="143.4" x2="300" y2="230" />
+    <line x1="450" y1="143.4" x2="300" y2="230" />
+    <line x1="300" y1="404" x2="300" y2="230" />
+  </g>
+
+  
+  <g mask="url(#b-cutout)">
+    
+    <rect x="204.5" y="68" width="44.5" height="146" rx="12" fill="url(#bazzite-grad)" />
+    
+    <rect x="204.5" y="170" width="73" height="44" fill="url(#bazzite-grad)" />
+    
+    <circle cx="277.5" cy="251" r="59" fill="none" stroke="url(#bazzite-grad)" stroke-width="44" />
+  </g>
+
+  
+  <g fill="#FFFFFF" mask="url(#dpad-arrows)">
+    <rect x="210.5" y="200.5" width="33" height="101" rx="7" />
+    <rect x="176.5" y="234.5" width="101" height="33" rx="7" />
+  </g>
+
+  
+  <g id="wordmark-ben">
+    
+    <rect x="41" y="445" width="18" height="66.5" fill="#FFFFFF" />
+    <circle cx="80.5" cy="511.5" r="30.5" fill="none" stroke="#FFFFFF" stroke-width="18" />
+
+    
+    <path d="M 194.5 511.5 A 30 30 0 1 0 187.5 530.8" fill="none" stroke="#FFFFFF" stroke-width="18" />
+    <line x1="135" y1="511.5" x2="203.5" y2="511.5" stroke="#FFFFFF" stroke-width="15" />
+
+    
+    <path d="M 220 472 L 220 551 M 220 507 A 26 26 0 0 1 272 507 L 272 551" fill="none" stroke="#FFFFFF" stroke-width="18" />
+  </g>
+
+  
+  <g id="wordmark-box">
+    
+    <rect x="321" y="445" width="18" height="66.5" fill="url(#box-grad)" />
+    <circle cx="360.5" cy="511.5" r="30.5" fill="none" stroke="url(#box-grad)" stroke-width="18" />
+
+    
+    <circle cx="445.5" cy="511.5" r="30.5" fill="none" stroke="url(#box-grad)" stroke-width="18" />
+    <circle cx="445.5" cy="511.5" r="8.5" fill="url(#box-grad)" />
+
+    
+    <polygon points="488,473 509,473 558,550 537,550" fill="url(#box-grad)" />
+    <polygon points="537,473 558,473 509,550 488,550" fill="url(#box-grad)" />
+  </g>
+</svg>

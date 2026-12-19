@@ -34,6 +34,7 @@ dnf5 install -y \
     malcontent-control \
     gnome-shell-extension-dash-to-panel \
     gnome-shell-extension-apps-menu \
+    plymouth-theme-spinner \
     openssh-server \
     jq \
     emacs-nw
@@ -79,6 +80,46 @@ docker:
   ${IMAGE_REPO}:
     use-sigstore-attachments: true
 EOF
+
+# 3.5 BenBox branding.
+#     Static assets (GDM logo, About icon, Plymouth theme + watermark) live in
+#     system_files/; originals are in assets/ outside the build context.
+BRAND_NAME="BenBox"
+OS_RELEASE=/usr/lib/os-release
+
+# Display name and icon: GNOME About, GRUB BLS entry titles (new deployments),
+# anything else reading os-release. ID/VARIANT_ID stay untouched so
+# Bazzite-specific tooling keeps working.
+for _key in NAME PRETTY_NAME DEFAULT_HOSTNAME LOGO; do
+    case "$_key" in
+        DEFAULT_HOSTNAME) _val="benbox" ;;
+        LOGO)             _val="distributor-logo-benbox" ;;
+        *)                _val="${BRAND_NAME}" ;;
+    esac
+    if grep -q "^${_key}=" "$OS_RELEASE"; then
+        sed -i "s|^${_key}=.*|${_key}=${_val}|" "$OS_RELEASE"
+    else
+        echo "${_key}=${_val}" >> "$OS_RELEASE"
+    fi
+done
+unset _key _val
+
+# Keep the Bazzite VARIANT_ID, rebrand the human-readable VARIANT only
+if grep -q '^VARIANT=' "$OS_RELEASE"; then
+    sed -i "s|^VARIANT=.*|VARIANT=\"${BRAND_NAME} (Bazzite GNOME)\"|" "$OS_RELEASE"
+fi
+
+# Refresh GTK icon cache for distributor-logo-benbox.png (RPM filetriggers don't run here)
+gtk4-update-icon-cache -f -t /usr/share/icons/hicolor
+
+# Plymouth boot splash: benbox.plymouth and watermark.png come from system_files/;
+# copy the spinner animation frames without overwriting watermark.png, then
+# rebuild the bootc/ostree initramfs.
+cp -a --update=none /usr/share/plymouth/themes/spinner/*.png /usr/share/plymouth/themes/benbox/
+plymouth-set-default-theme benbox
+KVER="$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -n1)"
+/usr/bin/dracut --no-hostonly --kver "$KVER" --reproducible --add ostree -f "/usr/lib/modules/${KVER}/initramfs.img"
+chmod 0600 "/usr/lib/modules/${KVER}/initramfs.img"
 
 # 4. Permissions and compiled dconf databases (Bazzite also runs dconf update at boot)
 chmod 0755 /usr/bin/kid-setup

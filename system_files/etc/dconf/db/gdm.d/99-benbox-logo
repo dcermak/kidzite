@@ -1,0 +1,3 @@
+# BenBox logo on the GDM login screen
+[org/gnome/login-screen]
+logo='/usr/share/benbox/logo.png'

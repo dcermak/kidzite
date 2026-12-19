@@ -1,6 +1,7 @@
-# kidzite: a locked-down Bazzite GNOME
+# kidzite: BenBox — a locked-down Bazzite GNOME
 
 A Bazzite for a kid that would just play forever and needs guardrails.
+Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 
 ## What's in the image
 
@@ -16,6 +17,38 @@ A Bazzite for a kid that would just play forever and needs guardrails.
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
 | Signature policy | `/etc/containers/policy.json`, `registries.d/kidzite.yaml`, `/etc/pki/containers/kidzite.pub` | Laptop only accepts updates signed with the repo key |
+| BenBox branding | `build_files/build.sh`, `system_files/usr/share/benbox/` | OS shows up as **BenBox** everywhere; custom logo at boot and on the login screen (see below) |
+
+## BenBox branding
+
+The image renames the OS to **BenBox** and ships pre-rendered PNG logos in
+`system_files/` (so no image conversion happens during the container build) for:
+
+- the Plymouth boot splash (`system_files/usr/share/plymouth/themes/benbox/`, based on the `spinner` theme)
+- the GDM login screen (`org.gnome.login-screen logo` via `/etc/dconf/db/gdm.d/99-benbox-logo`)
+- Settings > System > About (`LOGO=distributor-logo-benbox` in `os-release` + hicolor icon)
+
+The name itself shows up in `/usr/lib/os-release` (`NAME`, `PRETTY_NAME`,
+`VARIANT`, `DEFAULT_HOSTNAME`), so GNOME About and the GRUB boot menu entries
+of new deployments say BenBox. `ID`/`VARIANT_ID` keep their Bazzite values so
+Bazzite tooling keeps working. Already-installed deployments keep their old GRUB
+title until the first update.
+
+### Changing the logo
+
+The full-resolution source artwork lives in `assets/` (excluded from the
+container build context via `.containerignore`). To swap the logo:
+
+1. Replace `assets/logo.png` with a square PNG with transparent background.
+2. Run the generator script (requires `python3-pillow`):
+   ```
+   ./assets/generate-logos.py
+   ```
+   This updates:
+   - `system_files/usr/share/benbox/logo.png` (512×512 transparent, for GDM)
+   - `system_files/usr/share/plymouth/themes/benbox/watermark.png` (128×128 transparent, for Plymouth)
+   - `system_files/usr/share/icons/hicolor/512x512/apps/distributor-logo-benbox.png` (512×512 on a `#17172e` rounded dark plate so the white wordmark stays visible in light mode)
+3. Commit the updated files, push, and rebuild/update.
 
 **Child-only lockdown (dconf `kid` database):**
 - Locked: only these extensions load: Dash to Panel, Applications Menu,
