@@ -104,7 +104,21 @@ malcontent-client set-app-filter -n "$KID" \
     "${FILTER[@]}"
 malcontent-client get-app-filter -n "$KID"
 
-# --- 3. Screen time (only when a limit flag was given) ------------------------
+# --- 3. SSH: keep the kid off ssh -----------------------------------------
+STEP="ssh deny rule"
+# Two locks: 50-kidlock.conf only lets wheel accounts in at all, and this
+# drop-in denies the kid by name
+SSHD_DROPIN="/etc/ssh/sshd_config.d/51-kidlock-denyusers.conf"
+install -d -m 0755 /etc/ssh/sshd_config.d
+touch "$SSHD_DROPIN"
+if ! grep -qxF "DenyUsers $KID" "$SSHD_DROPIN"; then
+    echo "DenyUsers $KID" >> "$SSHD_DROPIN"
+fi
+chmod 0644 "$SSHD_DROPIN"
+systemctl reload sshd 2>/dev/null || true
+echo "ssh: '$KID' denied in $SSHD_DROPIN"
+
+# --- 4. Screen time (only when a limit flag was given) ------------------------
 STEP="screen-time limit"
 if (( ${#LIMIT_ARGS[@]} )); then
     malcontent-client set-session-limits -n "$KID" "${LIMIT_ARGS[@]}"

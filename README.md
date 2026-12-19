@@ -14,6 +14,7 @@ A Bazzite for a kid that would just play forever and needs guardrails.
 | Removed packages | `build_files/build.sh` | Distrobox, Toolbox, Lutris. The build stops if bootc, rpm-ostree, Podman or Flatpak go missing |
 | Podman admin-only | `build_files/build.sh` | `/usr/bin/podman` runs only for root and the `wheel` group |
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
+| SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
 | Signature policy | `/etc/containers/policy.json`, `registries.d/kidzite.yaml`, `/etc/pki/containers/kidzite.pub` | Laptop only accepts updates signed with the repo key |
 
 **Child-only lockdown (dconf `kid` database):**
@@ -74,7 +75,7 @@ BIOS/UEFI admin password, booting from USB off
 - [ ] The Applications menu shows up in the taskbar (Dash to Panel moves the top bar items into it)
 - [ ] When time runs out the screen locks, also with a terminal open; try logging in again outside the allowed time
 - [ ] On your admin account: `sudo kid-setup` output shows the filter; `malcontent-client get-app-filter kidname`
-- [ ] ssh is disabled or disabled just for the kid account
+- [ ] With sshd enabled (`ujust ssh enable`): the admin account can SSH in, the kid account can't
 
 ## Known limits
 
@@ -89,11 +90,12 @@ BIOS/UEFI admin password, booting from USB off
 - Saving changes in the Parental Controls app may change the app filter that
   `kid-setup` set.  Check with `malcontent-client get-app-filter kidname` and
   re-run `kid-setup` if entries are gone.
-- Screen time is only enforced for GNOME logins, any other login (text consoles, SSH) isn't
-  covered. Text consoles are switched off by this image, leave SSH off
-  (`systemctl is-enabled sshd` should not say `enabled`). malcontent's PAM module
-  (`malcontent-pam`) could check limits for other logins too, but it isn't installed or
-  wired into PAM here (TODO)
+- Screen time is only enforced for GNOME logins, any other login (text consoles,
+  SSH) isn't covered. Text consoles are switched off by this image. SSH is off
+  by default, but if you enable it via `ujust ssh enable`, only admin (wheel)
+  accounts can log in. malcontent's PAM module (`malcontent-pam`) could check
+  limits for other logins too, but it isn't installed or wired into PAM here
+  (TODO)
 
 ## Updating the lockdown later
 

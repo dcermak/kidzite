@@ -25,11 +25,15 @@ cp -avf /ctx/system_files/. /
 #    dash-to-panel      -> KDE-style bottom taskbar (Fedora package, UUID dash-to-panel@jderose9.github.com)
 #    apps-menu          -> category application menu from upstream GNOME (UUID apps-menu@gnome-shell-extensions.gcampax.github.com)
 #    jq                 -> used below to edit policy.json
+#    openssh-server     -> needed for the sshd_config.d lockdown drop-ins;
+#                          part of the Fedora Silverblue base, installed
+#                          anyway in case the base image ever drops it
 dnf5 install -y \
     malcontent-tools \
     malcontent-control \
     gnome-shell-extension-dash-to-panel \
     gnome-shell-extension-apps-menu \
+    openssh-server \
     jq
 
 # Remove Distrobox, Toolbox and Lutris
