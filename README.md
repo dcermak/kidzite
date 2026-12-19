@@ -68,6 +68,7 @@ BIOS/UEFI admin password, booting from USB off
 - [ ] Bazaar refuses to install anything
 - [ ] In the terminal, `sudo -v` fails (not an admin)
 - [ ] `distrobox` isn't found; `podman` gives "Permission denied"
+- [ ] `brew install hello` fails with a permissions error (Homebrew belongs to your admin account)
 - [ ] On your admin account: `podman --version` works, and `rpm-ostree status` shows this image
 - [ ] On your account after the first update: `systemctl status uupd` shows no errors about Distrobox
 - [ ] `gsettings set org.gnome.shell development-tools true` has no effect (key locked)
@@ -83,6 +84,10 @@ BIOS/UEFI admin password, booting from USB off
   software by accident".  Distrobox is removed and Podman is admin-only, but the
   child can still download a program (an AppImage, a single-file binary) into
   their home folder and run it
+- Homebrew: Bazzite gives `/home/linuxbrew` to UID 1000, normally your admin
+  account. The child can run tools you installed with brew, but can't install
+  new ones. `kid-setup` refuses to run if the child's account has UID 1000 or
+  owns the Homebrew folder (as there's nothing we can do)
 - Path entries (like `/usr/bin/lutris` in `blocked-apps.txt`) only **hide**
   programs in GNOME Shell, you can still run them from the terminal so better
   uninstall them. Flatpak fortunately complies
