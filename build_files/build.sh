@@ -38,14 +38,18 @@ dnf5 install -y \
     jq \
     emacs-nw
 
-# Remove Distrobox, Toolbox and Lutris
+# Remove Distrobox, Toolbox, Lutris, Bazaar
 TO_REMOVE=()
-for p in distrobox toolbox lutris; do
+for p in distrobox toolbox lutris bazaar; do
     rpm -q "$p" >/dev/null 2>&1 && TO_REMOVE+=("$p")
 done
 if (( ${#TO_REMOVE[@]} )); then
     dnf5 remove -y "${TO_REMOVE[@]}"
 fi
+
+# also delete the bazaar gnome shell extension
+rm -rf /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io
+
 
 # Safety net: stop the build if anything the update system needs has gone
 for p in bootc rpm-ostree podman flatpak; do
@@ -79,3 +83,6 @@ EOF
 # 4. Permissions and compiled dconf databases (Bazzite also runs dconf update at boot)
 chmod 0755 /usr/bin/kid-setup
 dconf update
+
+dnf clean all
+rm -rf /run/dnf

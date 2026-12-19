@@ -11,7 +11,7 @@ A Bazzite for a kid that would just play forever and needs guardrails.
 | dconf database `kid` | `/etc/dconf/db/kid.d/` | Lockdown for **child accounts only** (see below) |
 | `kid-setup` | `/usr/bin/kid-setup` | Applies everything per-user on the laptop |
 | Default block list | `/usr/share/kidlock/blocked-apps.txt` | Flatseal, Warehouse, Extension Manager, DistroShelf, etc |
-| Removed packages | `build_files/build.sh` | Distrobox, Toolbox, Lutris. The build stops if bootc, rpm-ostree, Podman or Flatpak go missing |
+| Removed packages | `build_files/build.sh` | Distrobox, Toolbox, Lutris, Bazaar. The build stops if bootc, rpm-ostree, Podman or Flatpak go missing |
 | Podman admin-only | `build_files/build.sh` | `/usr/bin/podman` runs only for root and the `wheel` group |
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
@@ -81,7 +81,7 @@ BIOS/UEFI admin password, booting from USB off
 ## Known limits
 
 - With the terminal allowed, "can't install software" becomes "can't install
-  software by accident".  Distrobox is removed and Podman is admin-only, but the
+  software by accident". Distrobox is removed and Podman is admin-only, but the
   child can still download a program (an AppImage, a single-file binary) into
   their home folder and run it
 - Homebrew: Bazzite gives `/home/linuxbrew` to UID 1000, normally your admin

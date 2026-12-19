@@ -6,8 +6,10 @@
 # They are NOT blocked from running: the kid can still start them from the terminal.
 # Paths that don't exist on the machine are skipped.
 /usr/bin/lutris
+/usr/bin/bazaar
 
 # Flatpak refs: Flatpak itself refuses to launch these for the kid
+app/io.github.kolunmi.Bazaar/x86_64/stable
 app/com.mattjakeman.ExtensionManager/x86_64/stable
 app/com.ranfdev.DistroShelf/x86_64/stable
 app/com.github.tchx84.Flatseal/x86_64/stable
