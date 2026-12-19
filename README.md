@@ -45,7 +45,7 @@ container build context via `.containerignore`). To swap the logo:
    ./assets/generate-logos.py
    ```
    This updates:
-   - `system_files/usr/share/benbox/logo.png` (512×512 transparent, for GDM)
+   - `system_files/usr/share/benbox/logo.png` (80px tall, trimmed transparent PNG, for GDM)
    - `system_files/usr/share/plymouth/themes/benbox/watermark.png` (128×128 transparent, for Plymouth)
    - `system_files/usr/share/icons/hicolor/512x512/apps/distributor-logo-benbox.png` (512×512 on a `#17172e` rounded dark plate so the white wordmark stays visible in light mode)
 3. Commit the updated files, push, and rebuild/update.

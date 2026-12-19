@@ -25,6 +25,14 @@ OUT_ABOUT = REPO_ROOT / "system_files/usr/share/icons/hicolor/512x512/apps/distr
 
 PLATE_COLOR = (0x17, 0x17, 0x2E, 255)
 PLATE_RADIUS = 100
+GDM_LOGO_HEIGHT = 80
+
+
+def trim_transparent(img: Image.Image, threshold: int = 10) -> Image.Image:
+    """Crop empty transparent margins so the logo sits tightly in its slot."""
+    mask = img.getchannel("A").point(lambda p: 255 if p > threshold else 0)
+    bbox = mask.getbbox()
+    return img.crop(bbox) if bbox else img
 
 
 def main() -> None:
@@ -34,10 +42,14 @@ def main() -> None:
 
     orig = Image.open(src).convert("RGBA")
 
-    # 1. GDM login screen (512x512, transparent)
+    # 1. GDM login screen (compact, transparent, trimmed)
+    #    GNOME Shell loads org.gnome.login-screen logo at its raw pixel size
+    #    with no scaling; a large PNG overflows upward over the user list.
     OUT_GDM.parent.mkdir(parents=True, exist_ok=True)
-    logo_512 = orig.resize((512, 512), Image.Resampling.LANCZOS)
-    logo_512.save(OUT_GDM, format="PNG", optimize=True)
+    gdm_src = trim_transparent(orig)
+    gdm_w = round(gdm_src.width * GDM_LOGO_HEIGHT / gdm_src.height)
+    logo_gdm = gdm_src.resize((gdm_w, GDM_LOGO_HEIGHT), Image.Resampling.LANCZOS)
+    logo_gdm.save(OUT_GDM, format="PNG", optimize=True)
 
     # 2. Plymouth boot splash watermark (128x128, transparent)
     OUT_PLYMOUTH.parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +58,7 @@ def main() -> None:
 
     # 3. GNOME Settings > About icon (512x512 on dark rounded plate for light mode)
     OUT_ABOUT.parent.mkdir(parents=True, exist_ok=True)
+    logo_512 = orig.resize((512, 512), Image.Resampling.LANCZOS)
     plate = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
     draw = ImageDraw.Draw(plate)
     draw.rounded_rectangle([(0, 0), (511, 511)], radius=PLATE_RADIUS, fill=PLATE_COLOR)
