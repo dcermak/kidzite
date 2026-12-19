@@ -38,13 +38,16 @@ through dconf's per-user profile `/run/dconf/user/<uid>`.
 2. Run one of:
 
 ```
-sudo kid-setup kidname
+sudo kid-setup kidname                            # lockdown only; screen time left as it is
 sudo kid-setup kidname --daily-limit 120          # 2 hours per day
-sudo kid-setup kidname --schedule 15:00-19:30     # only between these times
+sudo kid-setup kidname --schedule 15:00-19:30     # only between these times (same day)
+sudo kid-setup kidname --no-limit                 # remove the screen-time limit
 ```
 
-malcontent sets one kind of limit at a time. For a daily limit **and** a bedtime together, use the
-Parental Controls app (Screen Time page) instead.
+Running `kid-setup` without a limit flag never changes screen time, so limits
+you set in the Parental Controls app survive. `malcontent` sets one kind of
+limit at a time. For a daily limit **and** a bedtime together, or a schedule
+past midnight, use the Parental Controls app (Screen Time page) instead
 
 3. Have the child log out and in again.
 
@@ -71,6 +74,7 @@ BIOS/UEFI admin password, booting from USB off
 - [ ] The Applications menu shows up in the taskbar (Dash to Panel moves the top bar items into it)
 - [ ] When time runs out the screen locks, also with a terminal open; try logging in again outside the allowed time
 - [ ] On your admin account: `sudo kid-setup` output shows the filter; `malcontent-client get-app-filter kidname`
+- [ ] ssh is disabled or disabled just for the kid account
 
 ## Known limits
 
@@ -85,6 +89,11 @@ BIOS/UEFI admin password, booting from USB off
 - Saving changes in the Parental Controls app may change the app filter that
   `kid-setup` set.  Check with `malcontent-client get-app-filter kidname` and
   re-run `kid-setup` if entries are gone.
+- Screen time is only enforced for GNOME logins, any other login (text consoles, SSH) isn't
+  covered. Text consoles are switched off by this image, leave SSH off
+  (`systemctl is-enabled sshd` should not say `enabled`). malcontent's PAM module
+  (`malcontent-pam`) could check limits for other logins too, but it isn't installed or
+  wired into PAM here (TODO)
 
 ## Updating the lockdown later
 
