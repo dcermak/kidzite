@@ -126,4 +126,4 @@ chmod 0755 /usr/bin/kid-setup
 dconf update
 
 dnf clean all
-rm -rf /run/dnf
+rm -rf /run/dnf /var/lib/dnf/repos
