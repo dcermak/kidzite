@@ -1,0 +1,16 @@
+# Settings for child accounts only. Applied through the per-user dconf profile
+# /run/dconf/user/<uid> that kid-setup creates. The admin account never reads this database.
+#
+# The terminal is allowed. What stays locked is anything that runs code inside GNOME Shell,
+# because GNOME Shell is what enforces the screen-time lock.
+
+[org/gnome/shell]
+# Only custom installed extensions + bazzite bazaar integration (https://usebazaar.org/)
+enabled-extensions=['dash-to-panel@jderose9.github.com', 'apps-menu@gnome-shell-extensions.gcampax.github.com', 'appindicatorsupport@rgcjonas.gmail.com', 'bazaar-integration@kolunmi.github.io']
+disable-user-extensions=false
+# Only system extensions in /usr/share/gnome-shell/extensions may load
+allow-extension-installation=false
+# No Looking Glass (lg) developer console, which can run JavaScript inside GNOME Shell
+development-tools=false
+# Starting pins, can be changed
+favorite-apps=['org.mozilla.firefox.desktop', 'steam.desktop', 'io.github.kolunmi.Bazaar.desktop', 'org.gnome.Nautilus.desktop']

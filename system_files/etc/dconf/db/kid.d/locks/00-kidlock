@@ -1,0 +1,5 @@
+# dconf cannot lock whole directories, so every key is listed individually
+/org/gnome/shell/enabled-extensions
+/org/gnome/shell/disable-user-extensions
+/org/gnome/shell/allow-extension-installation
+/org/gnome/shell/development-tools

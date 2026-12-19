@@ -1,0 +1,18 @@
+# Default app filter for child accounts, used by kid-setup
+#
+# Put your own additions into /etc/kidlock/blocked-apps.txt and re-run kid-setup
+#
+# Absolute paths: GNOME Shell hides these from the kid's menu and search.
+# They are NOT blocked from running: the kid can still start them from the terminal.
+# Paths that don't exist on the machine are skipped.
+/usr/bin/lutris
+
+# Flatpak refs: Flatpak itself refuses to launch these for the kid
+app/com.mattjakeman.ExtensionManager/x86_64/stable
+app/com.ranfdev.DistroShelf/x86_64/stable
+app/com.github.tchx84.Flatseal/x86_64/stable
+app/io.github.flattool.Warehouse/x86_64/stable
+app/com.github.Matoking.protontricks/x86_64/stable
+app/com.vysp3r.ProtonPlus/x86_64/stable
+app/page.tesk.Refine/x86_64/stable
+app/org.gnome.Firmware/x86_64/stable
