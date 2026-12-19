@@ -6,7 +6,19 @@
 # They are NOT blocked from running: the kid can still start them from the terminal.
 # Paths that don't exist on the machine are skipped.
 /usr/bin/lutris
+# useless for the kiddo
 /usr/bin/bazaar
+# can't run it anyway
+/usr/bin/bbrew-helper
+/usr/bin/cardwire-gui
+
+# Admin tools. Most ask for an admin password before changing anything
+/usr/bin/firewall-config
+/usr/bin/btrfs-assistant
+/usr/bin/btrfs-assistant-launcher
+/usr/bin/malcontent-control
+/usr/bin/input-remapper-gtk
+/usr/bin/waydroid
 
 # Flatpak refs: Flatpak itself refuses to launch these for the kid
 app/io.github.kolunmi.Bazaar/x86_64/stable

@@ -41,7 +41,7 @@ dnf5 install -y \
 
 # Remove Distrobox, Toolbox, Lutris, Bazaar
 TO_REMOVE=()
-for p in distrobox toolbox lutris bazaar; do
+for p in distrobox toolbox lutris bazaar waydroid; do
     rpm -q "$p" >/dev/null 2>&1 && TO_REMOVE+=("$p")
 done
 if (( ${#TO_REMOVE[@]} )); then
