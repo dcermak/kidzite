@@ -28,13 +28,15 @@ cp -avf /ctx/system_files/. /
 #    openssh-server     -> needed for the sshd_config.d lockdown drop-ins;
 #                          part of the Fedora Silverblue base, installed
 #                          anyway in case the base image ever drops it
+#    emacs-nw           -> I want the editor I like
 dnf5 install -y \
     malcontent-tools \
     malcontent-control \
     gnome-shell-extension-dash-to-panel \
     gnome-shell-extension-apps-menu \
     openssh-server \
-    jq
+    jq \
+    emacs-nw
 
 # Remove Distrobox, Toolbox and Lutris
 TO_REMOVE=()
