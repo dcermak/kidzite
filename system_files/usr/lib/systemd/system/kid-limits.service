@@ -1,0 +1,17 @@
+[Unit]
+Description=Apply the kid's screen-time policy from Home Assistant
+Documentation=https://github.com/dcermak/kidzite/
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/kid-limits.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/kid-limits sync
+# Sandboxing: the helper only needs its state dir, a private tmp and the network
+# (AF_UNIX is for the system bus)
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/kid-limits
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

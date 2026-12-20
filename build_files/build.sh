@@ -123,6 +123,8 @@ chmod 0600 "/usr/lib/modules/${KVER}/initramfs.img"
 
 # 4. Permissions and compiled dconf databases (Bazzite also runs dconf update at boot)
 chmod 0755 /usr/bin/kid-setup
+chmod 0755 /usr/libexec/kid-limits
+systemctl enable kid-limits.timer
 dconf update
 
 dnf clean all

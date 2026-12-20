@@ -1,0 +1,603 @@
+#!/usr/bin/python3
+"""kid-limits: fetch, validate and apply the kid's screen-time policy.
+
+sync          fetch the settings URL from /etc/kid-limits.conf, store the weekly
+              policy in /var/lib/kid-limits/state.json and write today's values
+              to AccountsService (com.endlessm.ParentalControls.SessionLimits)
+
+sync --from-file PATH
+              read and validate the settings file from PATH instead of fetching
+
+get           print the stored policy, today's derived values and the native
+              AccountsService properties
+
+The settings file format is documented in `kid-limits-data-format.md`
+"""
+
+import argparse
+import datetime as dt
+import grp
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from http.client import HTTPException
+from pathlib import Path
+from typing import NoReturn, TypedDict
+from urllib.error import URLError
+from urllib.request import HTTPRedirectHandler, build_opener
+
+CONFIG_FILE = Path("/etc/kid-limits.conf")
+STATE_DIR = Path("/var/lib/kid-limits")
+STATE_FILE = STATE_DIR / "state.json"
+
+ACCOUNTS_BUS = "org.freedesktop.Accounts"
+SESSION_LIMITS_IFACE = "com.endlessm.ParentalControls.SessionLimits"
+
+FETCH_TIMEOUT_S = 10
+BUSCTL_TIMEOUT_S = 10
+MAX_FILE_BYTES = 64 * 1024
+HTTPS_PREFIX = "https://"
+
+DAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+# LimitType bits of com.endlessm.ParentalControls.SessionLimits
+LIMIT_TYPE_SCHEDULE = 1
+LIMIT_TYPE_DAILY = 2
+
+
+class SyncError(Exception):
+    """Any failure that keeps the stored policy and the current limits."""
+
+
+def log(level: str, msg: str) -> None:
+    print(f"kid-limits {level}: {msg}", file=sys.stderr, flush=True)
+
+
+def _fail(msg: str) -> NoReturn:
+    raise SyncError(f"invalid settings file: {msg}")
+
+
+# The published file and state.json hold "HH:MM" strings; internally everything
+# is normalized to minutes since local midnight so equality means "same policy".
+
+
+@dataclass(frozen=True)
+class Day:
+    """One weekday, normalized. start/end are minutes since local midnight
+    (1440 = 24:00); start is always before end."""
+
+    start: int
+    end: int
+    minutes: int  # 1-1440
+
+
+class Weekdays(TypedDict):
+    """All seven weekdays, keyed mon..sun."""
+
+    mon: Day
+    tue: Day
+    wed: Day
+    thu: Day
+    fri: Day
+    sat: Day
+    sun: Day
+
+
+@dataclass(frozen=True)
+class Extra:
+    """Dated extra minutes, an absolute total added to that one date."""
+
+    date: dt.date
+    minutes: int  # 0-240
+
+
+@dataclass(frozen=True)
+class Policy:
+    """A validated weekly policy."""
+
+    days: Weekdays
+    extra: Extra | None
+
+
+@dataclass(frozen=True)
+class Today:
+    """Today's derived values, the shape of the AccountsService properties."""
+
+    limit_type: int  # 0 none, 1 schedule, 2 daily limit, 3 both
+    schedule: tuple[int, int] | None  # seconds since local midnight
+    daily_limit: int | None  # seconds
+
+
+def read_config() -> tuple[str, str]:
+    """Parse /etc/kid-limits.conf as plain key=value lines; never sourced."""
+    try:
+        text = CONFIG_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise SyncError(f"{CONFIG_FILE} does not exist; deployers create it") from None
+    except OSError as e:
+        raise SyncError(f"cannot read {CONFIG_FILE}: {e}") from None
+
+    values: dict[str, str] = {}
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            log("warning", f"{CONFIG_FILE}:{lineno}: no '=', ignored")
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if key not in ("KID", "URL"):
+            log("warning", f"{CONFIG_FILE}:{lineno}: unknown key '{key}', ignored")
+            continue
+        values[key] = value
+
+    kid = values.get("KID", "")
+    url = values.get("URL", "")
+    if not kid or not url:
+        raise SyncError(f"{CONFIG_FILE} must set KID and URL")
+    if not url.startswith(HTTPS_PREFIX):
+        raise SyncError(f"URL must be {HTTPS_PREFIX}..., got '{url}'")
+    return kid, url
+
+
+def resolve_kid(kid: str) -> int:
+    """Safety checks on every run: the account exists, uid > 1000, not in wheel."""
+    try:
+        entry = pwd.getpwnam(kid)
+    except KeyError:
+        raise SyncError(f"user '{kid}' does not exist; changing nothing") from None
+    uid = entry.pw_uid
+    if uid <= 1000:
+        raise SyncError(
+            f"user '{kid}' is not a regular non-admin account (uid {uid}); refusing"
+        )
+    try:
+        wheel = grp.getgrnam("wheel")
+    except KeyError:
+        wheel = None
+    if wheel is not None and (entry.pw_gid == wheel.gr_gid or kid in wheel.gr_mem):
+        raise SyncError(f"user '{kid}' is in wheel (administrator); refusing")
+    return uid
+
+
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+HHMM_RE = re.compile(r"^([0-9]{2}):([0-9]{2})$")
+
+
+def parse_hhmm(value: object, what: str) -> int:
+    """'HH:MM' between 00:00 and 24:00 -> minutes since midnight."""
+    if not isinstance(value, str):
+        _fail(f"{what} must be a string")
+    match = HHMM_RE.match(value)
+    if match is None:
+        _fail(f"{what} '{value}' is not HH:MM")
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if hours > 24 or minutes > 59 or (hours == 24 and minutes != 0):
+        _fail(f"{what} '{value}' is out of range (00:00-24:00)")
+    return hours * 60 + minutes
+
+
+def parse_int(value: object, lo: int, hi: int, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        _fail(f"{what} must be an integer")
+    if not lo <= value <= hi:
+        _fail(f"{what} {value} is out of range ({lo}-{hi})")
+    return value
+
+
+def validate_file(data: bytes) -> Policy:
+    """Strictly validate a settings file, any problem is fatal"""
+    try:
+        raw = json.loads(data)
+    except (ValueError, UnicodeDecodeError) as e:
+        _fail(f"not valid JSON: {e}")
+    if not isinstance(raw, dict):
+        _fail("top level must be an object")
+
+    unknown = set(raw) - {"days", "extra"}
+    if unknown:
+        _fail(f"unknown key(s) {sorted(unknown)}")
+
+    days_raw = raw.get("days")
+    if not isinstance(days_raw, dict):
+        _fail("'days' must be an object")
+    if set(days_raw) != set(DAY_KEYS):
+        missing = set(DAY_KEYS) - set(days_raw)
+        extra = set(days_raw) - set(DAY_KEYS)
+        _fail(
+            f"'days' must have exactly the seven weekdays "
+            f"(missing {sorted(missing)}, unknown {sorted(extra)})"
+        )
+
+    days: dict[str, Day] = {}
+    for key in DAY_KEYS:
+        day_raw = days_raw[key]
+        if not isinstance(day_raw, dict):
+            _fail(f"days.{key} must be an object")
+        if set(day_raw) != {"from", "until", "minutes"}:
+            _fail(f"days.{key} must have exactly from, until, minutes")
+        start = parse_hhmm(day_raw["from"], f"days.{key}.from")
+        end = parse_hhmm(day_raw["until"], f"days.{key}.until")
+        if start >= end:
+            _fail(
+                f"days.{key}: from '{day_raw['from']}' must be before "
+                f"until '{day_raw['until']}'"
+            )
+        minutes = parse_int(day_raw["minutes"], 1, 1440, f"days.{key}.minutes")
+        days[key] = Day(start=start, end=end, minutes=minutes)
+
+    extra: Extra | None = None
+    extra_raw = raw.get("extra")
+    if extra_raw is not None:
+        if not isinstance(extra_raw, dict):
+            _fail("'extra' must be an object or null")
+        if set(extra_raw) != {"date", "minutes"}:
+            _fail("'extra' must have exactly date and minutes")
+        date_raw = extra_raw["date"]
+        if not isinstance(date_raw, str) or not DATE_RE.match(date_raw):
+            _fail("extra.date must be YYYY-MM-DD")
+        try:
+            date = dt.date(int(date_raw[0:4]), int(date_raw[5:7]), int(date_raw[8:10]))
+        except ValueError:
+            _fail(f"extra.date '{date_raw}' is not a real date")
+        minutes = parse_int(extra_raw["minutes"], 0, 240, "extra.minutes")
+        extra = Extra(date=date, minutes=minutes)
+
+    return Policy(
+        days=Weekdays(
+            mon=days["mon"],
+            tue=days["tue"],
+            wed=days["wed"],
+            thu=days["thu"],
+            fri=days["fri"],
+            sat=days["sat"],
+            sun=days["sun"],
+        ),
+        extra=extra,
+    )
+
+
+def hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"  # 1440 -> "24:00"
+
+
+def policy_to_file(policy: Policy) -> dict:
+    """Back to the file format (the shape of state.json)."""
+    days = {}
+    for key in DAY_KEYS:
+        day = policy.days[key]
+        days[key] = {
+            "from": hhmm(day.start),
+            "until": hhmm(day.end),
+            "minutes": day.minutes,
+        }
+    out: dict = {"days": days}
+    if policy.extra is not None:
+        out["extra"] = {
+            "date": policy.extra.date.isoformat(),
+            "minutes": policy.extra.minutes,
+        }
+    return out
+
+
+def load_state() -> Policy | None:
+    """The stored weekly policy, or None if missing/unreadable/invalid."""
+    try:
+        data = STATE_FILE.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise SyncError(f"cannot read {STATE_FILE}: {e}") from None
+    try:
+        return validate_file(data)
+    except SyncError as e:
+        log("warning", f"stored {STATE_FILE} is invalid, ignoring it ({e})")
+        return None
+
+
+def write_state(policy: Policy) -> None:
+    """Replace state.json atomically, root 0644 so the child can read it."""
+    payload = json.dumps(policy_to_file(policy), indent=2) + "\n"
+    tmp: str | None = None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".state-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, STATE_FILE)
+    except OSError as e:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise SyncError(f"cannot write {STATE_FILE}: {e}") from None
+    except BaseException:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def compute_today(policy: Policy, day: dt.date) -> Today:
+    """Pick today's weekday from the local clock and add today's extra."""
+    weekday = policy.days[DAY_KEYS[day.weekday()]]
+    minutes = weekday.minutes
+    if policy.extra is not None and policy.extra.date == day:
+        minutes = min(minutes + policy.extra.minutes, 1440)
+
+    schedule = None
+    if not (weekday.start == 0 and weekday.end == 1440):
+        schedule = (weekday.start * 60, weekday.end * 60)
+    daily_limit = None if minutes >= 1440 else minutes * 60
+    limit_type = (LIMIT_TYPE_SCHEDULE if schedule is not None else 0) | (
+        LIMIT_TYPE_DAILY if daily_limit is not None else 0
+    )
+    return Today(limit_type=limit_type, schedule=schedule, daily_limit=daily_limit)
+
+
+def busctl(*args: str) -> str:
+    cmd = ("busctl", "--system", *args)
+    try:
+        proc = subprocess.run(
+            cmd, check=False, capture_output=True, text=True, timeout=BUSCTL_TIMEOUT_S
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise SyncError(f"busctl {' '.join(args)} failed: {e}") from None
+    if proc.returncode != 0:
+        raise SyncError(f"busctl {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+@dataclass(frozen=True)
+class NativeProperties:
+    """The raw SessionLimits properties as read from the bus."""
+
+    limit_type: int
+    schedule: tuple[int, int]  # seconds since local midnight
+    daily_limit: int  # seconds
+
+
+def user_object_path(kid_uid: int) -> str:
+    return f"/org/freedesktop/Accounts/User{kid_uid}"
+
+
+def read_native(obj: str) -> NativeProperties:
+    """Read LimitType, DailySchedule, DailyLimit (get-property prints them in order)."""
+    out = busctl(
+        "get-property",
+        ACCOUNTS_BUS,
+        obj,
+        SESSION_LIMITS_IFACE,
+        "LimitType",
+        "DailySchedule",
+        "DailyLimit",
+    )
+    lines = [line.split() for line in out.splitlines() if line.strip()]
+    if len(lines) != 3:
+        raise SyncError(
+            f"unexpected busctl output for {obj}: expected 3 properties, got {len(lines)}"
+        )
+    try:
+        if lines[0][0] != "u" or len(lines[0]) != 2:
+            raise ValueError("LimitType")
+        limit_type = int(lines[0][1])
+
+        if lines[1][0] != "(uu)" or len(lines[1]) != 3:
+            raise ValueError("DailySchedule")
+        schedule = (int(lines[1][1]), int(lines[1][2]))
+
+        if lines[2][0] != "u" or len(lines[2]) != 2:
+            raise ValueError("DailyLimit")
+        daily_limit = int(lines[2][1])
+    except (IndexError, ValueError) as e:
+        raise SyncError(f"could not parse properties of {obj}: {e}") from None
+    return NativeProperties(
+        limit_type=limit_type, schedule=schedule, daily_limit=daily_limit
+    )
+
+
+def apply_today(kid_uid: int, today: Today) -> None:
+    """Make the SessionLimits properties of the kid match today's values.
+
+    Compares against what is currently on the bus and writes only what differs:
+    DailySchedule first, DailyLimit next, LimitType last (the type last so the
+    enforcement never sees a limit without its values). Then reads everything
+    back and raises SyncError if the bus does not reflect what was written.
+    """
+    obj = user_object_path(kid_uid)
+    current = read_native(obj)
+
+    schedule_wanted = today.schedule if today.limit_type & LIMIT_TYPE_SCHEDULE else None
+    daily_wanted = today.daily_limit if today.limit_type & LIMIT_TYPE_DAILY else None
+
+    changed = (
+        current.limit_type != today.limit_type
+        or (schedule_wanted is not None and current.schedule != schedule_wanted)
+        or (daily_wanted is not None and current.daily_limit != daily_wanted)
+    )
+    if not changed:
+        return
+
+    if schedule_wanted is not None and current.schedule != schedule_wanted:
+        busctl(
+            "set-property",
+            ACCOUNTS_BUS,
+            obj,
+            SESSION_LIMITS_IFACE,
+            "DailySchedule",
+            "(uu)",
+            str(schedule_wanted[0]),
+            str(schedule_wanted[1]),
+        )
+        log(
+            "info",
+            f"DailySchedule set to "
+            f"{hhmm(schedule_wanted[0] // 60)}-{hhmm(schedule_wanted[1] // 60)}",
+        )
+    if daily_wanted is not None and current.daily_limit != daily_wanted:
+        busctl(
+            "set-property",
+            ACCOUNTS_BUS,
+            obj,
+            SESSION_LIMITS_IFACE,
+            "DailyLimit",
+            "u",
+            str(daily_wanted),
+        )
+        log("info", f"DailyLimit set to {daily_wanted // 60} minutes")
+    if current.limit_type != today.limit_type:
+        busctl(
+            "set-property",
+            ACCOUNTS_BUS,
+            obj,
+            SESSION_LIMITS_IFACE,
+            "LimitType",
+            "u",
+            str(today.limit_type),
+        )
+        log("info", f"LimitType set to {today.limit_type}")
+
+    new = read_native(obj)
+    if (
+        new.limit_type != today.limit_type
+        or (schedule_wanted is not None and new.schedule != schedule_wanted)
+        or (daily_wanted is not None and new.daily_limit != daily_wanted)
+    ):
+        raise SyncError(
+            f"read-back mismatch on {obj}: got LimitType {new.limit_type}, "
+            f"DailySchedule {new.schedule}, DailyLimit {new.daily_limit}"
+        )
+
+
+class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith(HTTPS_PREFIX):
+            raise SyncError(f"redirect left HTTPS: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url: str) -> bytes:
+    """Fetch the settings file over HTTPS with a timeout."""
+    if not url.startswith(HTTPS_PREFIX):
+        raise SyncError(f"URL must be {HTTPS_PREFIX}..., got '{url}'")
+    opener = build_opener(_HttpsOnlyRedirectHandler)
+    try:
+        with opener.open(url, timeout=FETCH_TIMEOUT_S) as resp:
+            final = resp.geturl()
+            if not final.startswith(HTTPS_PREFIX):
+                raise SyncError(f"redirect left HTTPS: {final}")
+            data = resp.read(MAX_FILE_BYTES + 1)
+    except SyncError:
+        raise
+    except (URLError, HTTPException, OSError, ValueError) as e:
+        raise SyncError(f"fetch failed: {e}") from None
+    if len(data) > MAX_FILE_BYTES:
+        raise SyncError(f"settings file larger than {MAX_FILE_BYTES} bytes")
+    return data
+
+
+def cmd_sync(from_file: Path | None) -> None:
+    kid, url = read_config()
+    uid = resolve_kid(kid)
+
+    if from_file is not None:
+        try:
+            data = from_file.read_bytes()
+        except OSError as e:
+            raise SyncError(f"cannot read {from_file}: {e}") from None
+        new_policy = validate_file(data)
+        log("info", f"loaded policy from {from_file} (--from-file)")
+    else:
+        new_policy = None
+        try:
+            new_policy = validate_file(fetch(url))
+        except SyncError as e:
+            log("error", f"fetch/validate failed, keeping stored policy: {e}")
+
+    stored = load_state()
+    if new_policy is not None and new_policy != stored:
+        write_state(new_policy)
+        log("info", f"stored new policy in {STATE_FILE}")
+        stored = new_policy
+    if stored is None:
+        raise SyncError("no valid stored policy; nothing to apply")
+
+    today_date = dt.date.today()
+    today = compute_today(stored, today_date)
+    apply_today(uid, today)
+
+
+def cmd_get() -> None:
+    kid, _url = read_config()
+    uid = resolve_kid(kid)
+
+    policy = load_state()
+    if policy is None:
+        raise SyncError(f"no valid stored policy in {STATE_FILE}")
+
+    print(json.dumps(policy_to_file(policy), indent=2))
+
+    today_date = dt.date.today()
+    today = compute_today(policy, today_date)
+    schedule = ""
+    if today.schedule is not None:
+        schedule = (
+            f" (allowed {hhmm(today.schedule[0] // 60)}-"
+            f"{hhmm(today.schedule[1] // 60)})"
+        )
+    daily = "" if today.daily_limit is None else f" ({today.daily_limit // 60} min)"
+    print(
+        f"today {today_date} ({DAY_KEYS[today_date.weekday()]}): "
+        f"LimitType {today.limit_type}{schedule}{daily}"
+    )
+
+    obj = user_object_path(uid)
+    current = read_native(obj)
+    print(
+        f"native on {obj}: LimitType {current.limit_type}, "
+        f"DailySchedule {current.schedule}, DailyLimit {current.daily_limit}"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="kid-limits",
+        description="Apply the kid's screen-time policy from Home Assistant.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    sync = commands.add_parser("sync", help="fetch, store and apply today's policy")
+    sync.add_argument(
+        "--from-file",
+        type=Path,
+        metavar="PATH",
+        help="read the settings file from PATH instead of the URL (for testing)",
+    )
+    commands.add_parser(
+        "get", help="print policy, today's values and native properties"
+    )
+    args = parser.parse_args()
+
+    try:
+        if args.command == "sync":
+            cmd_sync(args.from_file)
+        else:
+            cmd_get()
+    except SyncError as e:
+        log("error", str(e))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

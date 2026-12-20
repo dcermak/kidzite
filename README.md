@@ -17,6 +17,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
 | Signature policy | `/etc/containers/policy.json`, `registries.d/kidzite.yaml`, `/etc/pki/containers/kidzite.pub` | Laptop only accepts updates signed with the repo key |
+| kid-limits | `/usr/libexec/kid-limits`, `kid-limits.service`, `kid-limits.timer` | Fetches the screen-time policy from an external source every 60 s (see [kid-limits](#kid-limits)) |
 | BenBox branding | `build_files/build.sh`, `system_files/usr/share/benbox/` | OS shows up as **BenBox** everywhere; custom logo at boot and on the login screen (see below) |
 
 ## BenBox branding
@@ -50,14 +51,39 @@ container build context via `.containerignore`). To swap the logo:
    - `system_files/usr/share/icons/hicolor/512x512/apps/distributor-logo-benbox.png` (512×512 on a `#17172e` rounded dark plate so the white wordmark stays visible in light mode)
 3. Commit the updated files, push, and rebuild/update.
 
-**Child-only lockdown (dconf `kid` database):**
+## Child-only lockdown (dconf `kid` database)
 - Locked: only these extensions load: Dash to Panel, Applications Menu,
   AppIndicator, Bazaar integration
 - Locked: no installing extensions & no Looking Glass developer console
 - Starting taskbar pins: Firefox, Steam, Bazaar, Files (the child can change them)
 
-The admin account is untouched: `kid-setup` gives only the child's uid the `kid` database,
-through dconf's per-user profile `/run/dconf/user/<uid>`.
+The admin account is untouched: `kid-setup` gives only the child's uid the `kid`
+database, through dconf's per-user profile `/run/dconf/user/<uid>`.
+
+### kid-limits
+
+A root service (`kid-limits.timer`, every 60 s) fetches a JSON settings file
+over HTTPS and writes malcontent's native session limits, so GNOME Shell
+enforces them, also offline (data format, see
+[kid-limits-data-format.md](kid-limits-data-format.md))
+
+Per laptop, the deployer provides `/etc/kid-limits.conf` (root, 0600, plain
+`key=value`):
+
+```ini
+KID=kidname
+URL=https://my-url/settings.json
+```
+
+The service skips runs until that file exists. The URL must be HTTPS.
+State is kept in `/var/lib/kid-limits/state.json` (root 0644, the child can read
+it).
+
+Read the current limits via:
+```bash
+sudo /usr/libexec/kid-limits get
+```
+
 
 ## Post Bazzite install steps
 
