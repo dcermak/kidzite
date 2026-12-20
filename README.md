@@ -8,7 +8,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | Piece | Where | Effect |
 |---|---|---|
 | `malcontent-tools`, `malcontent-control` | Fedora packages | `malcontent-client` CLI + Parental Controls app |
-| Dash to Panel, Applications Menu | Fedora packages, in `/usr/share/gnome-shell/extensions` | KDE-style taskbar and category menu, protected from deletion |
+| Dash to Panel | Fedora packages, in `/usr/share/gnome-shell/extensions` | KDE-style taskbar protected from deletion |
 | dconf database `kid` | `/etc/dconf/db/kid.d/` | Lockdown for **child accounts only** (see below) |
 | `kid-setup` | `/usr/bin/kid-setup` | Applies everything per-user on the laptop |
 | Default block list | `/usr/share/kidlock/blocked-apps.txt` | Flatseal, Warehouse, Extension Manager, DistroShelf, etc |

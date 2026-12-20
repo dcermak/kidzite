@@ -5,7 +5,7 @@
 
 [org/gnome/shell]
 # Only custom installed extensions
-enabled-extensions=['dash-to-panel@jderose9.github.com', 'apps-menu@gnome-shell-extensions.gcampax.github.com', 'appindicatorsupport@rgcjonas.gmail.com']
+enabled-extensions=['dash-to-panel@jderose9.github.com', 'appindicatorsupport@rgcjonas.gmail.com']
 disable-user-extensions=false
 # Only system extensions in /usr/share/gnome-shell/extensions may load
 allow-extension-installation=false

@@ -23,7 +23,6 @@ cp -avf /ctx/system_files/. /
 #    malcontent-tools   -> /usr/bin/malcontent-client (used by kid-setup)
 #    malcontent-control -> the Parental Controls app (no-op if already installed)
 #    dash-to-panel      -> KDE-style bottom taskbar (Fedora package, UUID dash-to-panel@jderose9.github.com)
-#    apps-menu          -> category application menu from upstream GNOME (UUID apps-menu@gnome-shell-extensions.gcampax.github.com)
 #    jq                 -> used below to edit policy.json
 #    openssh-server     -> needed for the sshd_config.d lockdown drop-ins;
 #                          part of the Fedora Silverblue base, installed
@@ -33,7 +32,6 @@ dnf5 install -y \
     malcontent-tools \
     malcontent-control \
     gnome-shell-extension-dash-to-panel \
-    gnome-shell-extension-apps-menu \
     plymouth-theme-spinner \
     openssh-server \
     jq \
