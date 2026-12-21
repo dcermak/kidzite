@@ -49,7 +49,7 @@ Optional, `null` or a missing key means no extra time. Present at most once:
 | Key | Type | Range | Meaning |
 | :---- | :---- | :---- | :---- |
 | `date` | string | `YYYY-MM-DD`, a real calendar date | The one date it applies to |
-| `minutes` | int | 0–240 | Extra minutes for that date |
+| `minutes` | int | 0–720 | Extra minutes for that date (up to 12h) |
 
 Rules:
 

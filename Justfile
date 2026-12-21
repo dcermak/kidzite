@@ -447,6 +447,21 @@ lint:
     # Run shellcheck on all Bash scripts
     find . -iname "*.sh" -type f -exec shellcheck "{}" ';'
 
+    # Lint and unit-test kid-limits (Python)
+    if ! command -v ruff &> /dev/null; then
+        echo "ruff could not be found. Please install it."
+        exit 1
+    fi
+    ruff check system_files/usr/libexec/kid-limits tests/test_kid_limits.py
+    ruff format --check system_files/usr/libexec/kid-limits tests/test_kid_limits.py
+    python3 -B -m unittest tests/test_kid_limits.py
+
+test-kid-limits:
+    #!/usr/bin/env bash
+    set -eoux pipefail
+    # Unit tests for kid-limits (Python)
+    python3 -B -m unittest -v tests/test_kid_limits.py
+
 # Runs shfmt on all Bash scripts
 format:
     #!/usr/bin/env bash
@@ -458,3 +473,11 @@ format:
     fi
     # Run shfmt on all Bash scripts
     find . -iname "*.sh" -type f -exec shfmt --write "{}" ';'
+
+    # Check if ruff is installed
+    if ! command -v ruff &> /dev/null; then
+        echo "ruff could not be found. Please install it."
+        exit 1
+    fi
+    # Format Python sources
+    ruff format system_files/usr/libexec/kid-limits tests/test_kid_limits.py
