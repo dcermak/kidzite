@@ -1,0 +1,4 @@
+# The translatable sources of kid-screen-time@kidzite, relative to the repo
+# root (xgettext is run from there by the i18n recipes in the Justfile).
+system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/extension.js
+system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js

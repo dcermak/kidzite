@@ -84,6 +84,19 @@ Read the current limits via:
 sudo /usr/libexec/kid-limits get
 ```
 
+### kid-screen-time extension
+
+`kid-screen-time@kidzite` (in `/usr/share/gnome-shell/extensions`, enabled and
+locked via the `kid` dconf database) shows the child how much screen time is
+left: a countdown in the top bar ("1:12 left", "Locked" once the limit is
+reached) and a menu with today's allowed hours, daily limit and any extra time
+from `state.json`.
+
+Maintenance recipes: `just i18n-pot`, `just i18n-update`, `just i18n-compile`
+
+If a GNOME update breaks the extension, GNOME turns it off and the child loses
+the display but the limits still apply.
+
 
 ## Post Bazzite install steps
 

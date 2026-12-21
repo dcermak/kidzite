@@ -435,7 +435,7 @@ spawn-vm rebuild="0" type="qcow2" ram="6G":
       --vsock=false --pass-ssh-key=false \
       -i ./output/**/*.{{ type }}
 
-# Runs shell check on all Bash scripts
+# Runs shell check on all Bash scripts, Python lint/tests, and extension tests/i18n checks
 lint:
     #!/usr/bin/env bash
     set -eoux pipefail
@@ -454,13 +454,30 @@ lint:
     fi
     ruff check system_files/usr/libexec/kid-limits tests/test_kid_limits.py
     ruff format --check system_files/usr/libexec/kid-limits tests/test_kid_limits.py
-    python3 -B -m unittest tests/test_kid_limits.py
+    just test-kid-limits
+    just test-extension
 
 test-kid-limits:
     #!/usr/bin/env bash
     set -eoux pipefail
     # Unit tests for kid-limits (Python)
     python3 -B -m unittest -v tests/test_kid_limits.py
+
+test-extension:
+    #!/usr/bin/env bash
+    set -eoux pipefail
+    # Unit tests for the kid-screen-time extension logic (plain Node)
+    node tests/kidLimitsCore.test.js
+
+    # Translations: every source in POTFILES.in must exist, po/de.po must cover
+    # every msgid in the pot file, and the compiled catalog must exist
+    test -f po/POTFILES.in
+    while IFS= read -r file; do
+        [[ -f "$file" ]] || { echo "po/POTFILES.in lists missing file: $file"; exit 1; }
+    done < <(grep -v '^#' po/POTFILES.in | grep -v '^$')
+    msgfmt --check --statistics -o /dev/null po/de.po
+    msgcmp po/de.po po/kid-screen-time.pot
+    test -f system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/locale/de/LC_MESSAGES/kid-screen-time@kidzite.mo
 
 # Runs shfmt on all Bash scripts
 format:
@@ -481,3 +498,37 @@ format:
     fi
     # Format Python sources
     ruff format system_files/usr/libexec/kid-limits tests/test_kid_limits.py
+
+# Regenerate po/kid-screen-time.pot from the extension sources
+i18n-pot:
+    #!/usr/bin/env bash
+    set -eoux pipefail
+    xgettext --from-code=UTF-8 --add-comments=translators \
+        --keyword=gettext --keyword=_ --keyword=ngettext:1,2 \
+        --package-name="kid-screen-time@kidzite" --package-version="1.0" \
+        --msgid-bugs-address="https://github.com/dcermak/kidzite/issues" \
+        -o po/kid-screen-time.pot \
+        system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/extension.js \
+        system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js
+    echo "po/kid-screen-time.pot regenerated. Merge into po/*.po with: msgmerge --update po/de.po po/kid-screen-time.pot"
+
+# Merge the current pot into all po files and recompile the locale catalogs
+i18n-update:
+    #!/usr/bin/env bash
+    set -eoux pipefail
+    for po in po/*.po; do
+        msgmerge --update --backup=none "$po" po/kid-screen-time.pot
+    done
+
+# Compile all po files into the extension's locale/ directory
+i18n-compile:
+    #!/usr/bin/env bash
+    set -eoux pipefail
+    domain="kid-screen-time@kidzite"
+    extdir="system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite"
+    for po in po/*.po; do
+        lang="${po%.po}"
+        lang="${lang##*/}"
+        msgfmt --check -o "$extdir/locale/$lang/LC_MESSAGES/$domain.mo" "$po"
+        echo "compiled $po -> $extdir/locale/$lang/LC_MESSAGES/$domain.mo"
+    done

@@ -1,0 +1,9 @@
+{
+  "uuid": "kid-screen-time@kidzite",
+  "name": "Kid Screen Time",
+  "description": "Shows the kid how much screen time is left; the limits are managed by Parental Controls and kid-limits.",
+  "shell-version": ["51"],
+  "session-modes": ["user"],
+  "gettext-domain": "kid-screen-time@kidzite",
+  "url": "https://github.com/dcermak/kidzite"
+}

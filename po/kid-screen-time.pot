@@ -1,0 +1,87 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the kid-screen-time@kidzite package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: kid-screen-time@kidzite 1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/dcermak/kidzite/issues\n"
+"POT-Creation-Date: 2026-12-21 23:00+0100\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=CHARSET\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/extension.js:40
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/extension.js:232
+msgid "Screen time"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/extension.js:52
+msgid "Today"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/extension.js:242
+#, javascript-format
+msgid "%d minute of screen time left"
+msgid_plural "%d minutes of screen time left"
+msgstr[0] ""
+msgstr[1] ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/extension.js:245
+msgid "The computer will lock when the time is used up."
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:232
+msgid "Allowed hours"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:234
+msgid "All day"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:239
+msgid "No daily limit"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:240
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:249
+#, javascript-format
+msgid "%d minute"
+msgid_plural "%d minutes"
+msgstr[0] ""
+msgstr[1] ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:241
+msgid "Daily limit"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:247
+msgid "Includes extra time"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:267
+msgid "Locked"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:269
+msgid "Less than a minute left"
+msgstr ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:274
+#, javascript-format
+msgid "%d minute left"
+msgid_plural "%d minutes left"
+msgstr[0] ""
+msgstr[1] ""
+
+#: system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/kidLimitsCore.js:280
+#, javascript-format
+msgid "%d:%02d left"
+msgstr ""

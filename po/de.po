@@ -1,0 +1,65 @@
+# German translations for kid-screen-time@kidzite.
+# This file is distributed under the same license as the kidzite package.
+msgid ""
+msgstr ""
+"Project-Id-Version: kid-screen-time@kidzite 1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/dcermak/kidzite/issues\n"
+"PO-Revision-Date: 2026-12-21 23:00+0100\n"
+"Last-Translator: Dan Čermák <dan.cermak@posteo.net>\n"
+"Language-Team: German\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Screen time"
+msgstr "Bildschirmzeit"
+
+msgid "Today"
+msgstr "Heute"
+
+msgid "%d minute of screen time left"
+msgid_plural "%d minutes of screen time left"
+msgstr[0] "Noch %d Minute Bildschirmzeit"
+msgstr[1] "Noch %d Minuten Bildschirmzeit"
+
+msgid "The computer will lock when the time is used up."
+msgstr "Der Computer wird gesperrt, wenn die Zeit abgelaufen ist."
+
+msgid "Allowed hours"
+msgstr "Erlaubte Zeiten"
+
+msgid "All day"
+msgstr "Den ganzen Tag"
+
+msgid "No daily limit"
+msgstr "Kein Tageslimit"
+
+#. Translators: minutes of allowed screen time
+msgid "%d minute"
+msgid_plural "%d minutes"
+msgstr[0] "%d Minute"
+msgstr[1] "%d Minuten"
+
+msgid "Daily limit"
+msgstr "Tageslimit"
+
+msgid "Includes extra time"
+msgstr "Enthält Zusatzzeit"
+
+msgid "Locked"
+msgstr "Gesperrt"
+
+msgid "Less than a minute left"
+msgstr "Weniger als eine Minute übrig"
+
+#. Translators: remaining screen time, shown in the top bar
+msgid "%d minute left"
+msgid_plural "%d minutes left"
+msgstr[0] "%d Minute übrig"
+msgstr[1] "%d Minuten übrig"
+
+#. Translators: remaining screen time over an hour, shown in the top bar
+msgid "%d:%02d left"
+msgstr "%d:%02d übrig"

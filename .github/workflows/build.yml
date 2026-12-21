@@ -21,6 +21,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test_extension:
+    name: Test kid-screen-time extension
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 #v4.0.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Ensure gettext is installed
+        run: command -v msgfmt >/dev/null || (sudo apt-get update && sudo apt-get install -y gettext)
+
+      - name: Test extension and translations
+        run: just test-extension
+
   test_kid_limits:
     name: Test kid-limits
     runs-on: ubuntu-26.04
@@ -48,6 +70,7 @@ jobs:
     name: Build and push image
     runs-on: ubuntu-26.04
     needs:
+      - test_extension
       - test_kid_limits
 
     permissions:
