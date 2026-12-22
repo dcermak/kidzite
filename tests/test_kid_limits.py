@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from types import SimpleNamespace
@@ -883,6 +884,25 @@ class TestKidLimitsEndToEnd(unittest.TestCase):
         self.assertEqual(bus.writes, [])
         self.assertEqual(logs, [])
 
+    def test_sync_caches_change_for_another_weekday_without_bus_writes(self) -> None:
+        kl.write_state(
+            kl.validate_file(encode_json(sample_policy_dict())), self.state_file
+        )
+        changed = sample_policy_dict(extra={"date": "2026-12-20", "minutes": 720})
+        bus = FakeBus(kl.NativeProperties(3, (36000, 72000), 10800))
+        app = kl.KidLimits(
+            config_file=self.config_file,
+            state_file=self.state_file,
+            bus=bus,
+            fetch_fn=lambda url: encode_json(changed),
+            resolve_kid_fn=lambda kid: 1001,
+            today_fn=lambda: dt.date(2026, 12, 19),
+            log_fn=lambda *_: None,
+        )
+        app.sync()
+        self.assertEqual(json.loads(self.state_file.read_bytes()), changed)
+        self.assertEqual(bus.writes, [])
+
     def test_sync_offline_across_midnight_applies_new_day(self) -> None:
         bus = FakeBus()
         current_day = dt.date(2026, 12, 18)  # Friday: 15:00-20:00, 120 min
@@ -924,29 +944,137 @@ class TestKidLimitsEndToEnd(unittest.TestCase):
         )
 
     def test_sync_invalid_remote_keeps_stored_policy_and_limits(self) -> None:
-        bus = FakeBus()
+        initial = kl.NativeProperties(
+            limit_type=3, schedule=(36000, 72000), daily_limit=10800
+        )
+        bus = FakeBus(initial)
         valid = kl.validate_file(encode_json(sample_policy_dict()))
         kl.write_state(valid, self.state_file)
+        payloads = {
+            "missing weekdays": b'{"days": {}}',
+            "too much extra time": encode_json(
+                sample_policy_dict(extra={"date": "2026-12-19", "minutes": 721})
+            ),
+            "too deeply nested": b"[" * 10_000 + b"]" * 10_000,
+        }
         logs: list[tuple[str, str]] = []
+        for label, payload in payloads.items():
+            with self.subTest(case=label):
+                logs.clear()
+                app = kl.KidLimits(
+                    config_file=self.config_file,
+                    state_file=self.state_file,
+                    bus=bus,
+                    fetch_fn=lambda url, payload=payload: payload,
+                    resolve_kid_fn=lambda kid: 1001,
+                    today_fn=lambda: dt.date(2026, 12, 19),
+                    log_fn=lambda lvl, msg: logs.append((lvl, msg)),
+                )
+                app.sync()
+                self.assertTrue(any(lvl == "error" for lvl, _ in logs))
+                self.assertEqual(kl.load_state(self.state_file), valid)
+                self.assertEqual(bus.props, initial)
+                self.assertEqual(bus.writes, [])
 
+    def test_sync_restores_state_and_native_limits_on_update_failure(self) -> None:
+        old_doc = encode_json(
+            sample_policy_dict(
+                overrides={
+                    "sat": {"from": "00:00", "until": "24:00", "minutes": 120},
+                }
+            )
+        )
+        self.state_file.parent.mkdir()
+        self.state_file.write_bytes(old_doc)
+        initial = kl.NativeProperties(
+            limit_type=2, schedule=(28800, 45000), daily_limit=7200
+        )
+        for failure in ("write", "read-back", "commit"):
+            with self.subTest(failure=failure):
+                bus = FakeBus(
+                    initial,
+                    ignore_props={"DailyLimit"} if failure == "read-back" else set(),
+                )
+                app = kl.KidLimits(
+                    config_file=self.config_file,
+                    state_file=self.state_file,
+                    bus=bus,
+                    fetch_fn=lambda url: encode_json(sample_policy_dict()),
+                    resolve_kid_fn=lambda kid: 1001,
+                    today_fn=lambda: dt.date(2026, 12, 19),
+                    log_fn=lambda *_: None,
+                )
+
+                def fail_after_write(
+                    uid: int,
+                    limit: int,
+                    write: Callable[[int, int], None] = bus.set_daily_limit,
+                ) -> None:
+                    write(uid, limit)
+                    if limit == 10800:
+                        raise kl.SyncError("set call timed out after writing")
+
+                with contextlib.ExitStack() as stack:
+                    if failure == "write":
+                        stack.enter_context(
+                            patch.object(
+                                bus, "set_daily_limit", side_effect=fail_after_write
+                            )
+                        )
+                    if failure == "commit":
+                        stack.enter_context(
+                            patch.object(
+                                kl.os, "replace", side_effect=OSError("commit failed")
+                            )
+                        )
+                    stack.enter_context(self.assertRaises(kl.SyncError))
+                    app.sync()
+
+                self.assertEqual(self.state_file.read_bytes(), old_doc)
+                self.assertEqual(
+                    list(self.state_file.parent.iterdir()), [self.state_file]
+                )
+                self.assertEqual(bus.props, initial)
+
+    def test_sync_logs_unconfirmed_rollback_and_keeps_stored_policy(self) -> None:
+        valid = kl.validate_file(encode_json(sample_policy_dict()))
+        kl.write_state(valid, self.state_file)
+        initial = kl.NativeProperties(
+            limit_type=2, schedule=(28800, 45000), daily_limit=7200
+        )
+        bus = FakeBus(initial, ignore_props={"LimitType"})
+        logs: list[tuple[str, str]] = []
         app = kl.KidLimits(
             config_file=self.config_file,
             state_file=self.state_file,
             bus=bus,
-            fetch_fn=lambda url: b'{"days": {}}',
+            fetch_fn=lambda url: encode_json(
+                sample_policy_dict(extra={"date": "2026-12-19", "minutes": 30})
+            ),
             resolve_kid_fn=lambda kid: 1001,
             today_fn=lambda: dt.date(2026, 12, 19),
             log_fn=lambda lvl, msg: logs.append((lvl, msg)),
         )
-        app.sync()
+        set_schedule = bus.set_schedule
 
-        self.assertTrue(any(lvl == "error" for lvl, _ in logs))
+        def fail_on_restore(uid: int, start: int, end: int) -> None:
+            if (start, end) == initial.schedule:
+                raise kl.SyncError("restore denied")
+            set_schedule(uid, start, end)
+
+        with (
+            patch.object(bus, "set_schedule", side_effect=fail_on_restore),
+            self.assertRaisesRegex(kl.SyncError, "read-back mismatch"),
+        ):
+            app.sync()
+
         self.assertEqual(kl.load_state(self.state_file), valid)
-        self.assertEqual(
-            bus.props,
-            kl.NativeProperties(
-                limit_type=3, schedule=(36000, 72000), daily_limit=10800
-            ),
+        self.assertEqual(bus.props.daily_limit, initial.daily_limit)
+        self.assertTrue(
+            any(
+                lvl == "error" and "could not verify rollback" in msg
+                for lvl, msg in logs
+            )
         )
 
     def test_sync_fails_when_fetch_fails_and_no_state(self) -> None:

@@ -1,5 +1,5 @@
 [Unit]
-Description=Apply the kid's screen-time policy from Home Assistant
+Description=Apply the kid's screen-time policy from a json policy
 Documentation=https://github.com/dcermak/kidzite/
 Wants=network-online.target
 After=network-online.target

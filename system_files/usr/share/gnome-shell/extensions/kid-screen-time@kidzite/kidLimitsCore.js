@@ -6,6 +6,7 @@ export const DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
 export const MINUTE_SECONDS = 60;
 const MINUTES_PER_DAY = 24 * 60;
+const MAX_EXTRA_MINUTES = 12 * 60;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
@@ -138,7 +139,8 @@ export function validatePolicy(raw) {
       return null;
 
     const minutes = extraRaw.minutes;
-    if (!Number.isInteger(minutes) || minutes < 0 || minutes > 240) return null;
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > MAX_EXTRA_MINUTES)
+      return null;
 
     extra = { date, minutes };
   }

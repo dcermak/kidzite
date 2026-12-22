@@ -163,8 +163,8 @@ test('validatePolicy rejects invalid times in days', () => {
     }
 });
 
-test('validatePolicy rejects extra over 240 minutes', () => {
-    const extra = {date: '2026-12-20', minutes: 241};
+test('validatePolicy rejects extra over 720 minutes', () => {
+    const extra = {date: '2026-12-20', minutes: 721};
     assert.equal(Core.validatePolicy(policyWith({extra})), null);
 });
 
@@ -296,14 +296,15 @@ test('menuRows shows "No daily limit" for 1440 minutes', () => {
     assert.equal(rows[1].value, 'No daily limit');
 });
 
-test('menuRows shows extra time on its date', () => {
+test('menuRows shows up to 720 extra minutes on its date', () => {
     const policy = Core.validatePolicy(policyWith({
-        extra: {date: '2026-12-18', minutes: 30},
+        extra: {date: '2026-12-18', minutes: 720},
     }));
     const rows = Core.menuRows(policy, new Date(2026, 11, 18), gettext, ngettext);
 
     assert.equal(rows.length, 3);
-    assert.deepEqual(rows[2], {label: 'Includes extra time', value: '30 minutes'});
+    assert.deepEqual(rows[1], {label: 'Daily limit', value: '840 minutes'});
+    assert.deepEqual(rows[2], {label: 'Includes extra time', value: '720 minutes'});
 });
 
 test('menuRows returns null without a policy', () => {

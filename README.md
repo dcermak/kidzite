@@ -62,22 +62,20 @@ database, through dconf's per-user profile `/run/dconf/user/<uid>`.
 
 ### kid-limits
 
-A root service (`kid-limits.timer`, every 60 s) fetches a JSON settings file
-over HTTPS and writes malcontent's native session limits, so GNOME Shell
-enforces them, also offline (data format, see
+A root service (`kid-limits.timer`, every 60 s) fetches a JSON policy file over
+HTTPS and writes malcontent's native session limits, so GNOME Shell enforces
+them, also offline (data format, see
 [kid-limits-data-format.md](kid-limits-data-format.md))
 
-Per laptop, the deployer provides `/etc/kid-limits.conf` (root, 0600, plain
-`key=value`):
+Run `kid-setup` with `--url` to configure the service (see [Create and lock the
+child account](#create-and-lock-the-child-account)). It saves the account name and
+HTTPS URL in `/etc/kid-limits.conf`, owned by root with mode `0600`. The service
+skips runs until the file exists.
 
-```ini
-KID=kidname
-URL=https://my-url/settings.json
-```
-
-The service skips runs until that file exists. The URL must be HTTPS.
-State is kept in `/var/lib/kid-limits/state.json` (root 0644, the child can read
-it).
+The cached policy is in `/var/lib/kid-limits/state.json`. The child can read it
+but cannot change it. The service saves a new policy after it verifies today's
+limits in AccountsService. If an update fails, it keeps the cached policy and
+tries to restore any native limits it changed.
 
 Read the current limits via:
 ```bash
@@ -108,19 +106,15 @@ the display but the limits still apply.
 ### Create and lock the child account
 
 1. Settings > System > Users > Add User > **Standard**. Set a password.
-2. Run one of:
+2. Apply the lockdown and give `kid-limits` the URL of the published policy:
 
-```
-sudo kid-setup kidname                            # lockdown only; screen time left as it is
-sudo kid-setup kidname --daily-limit 120          # 2 hours per day
-sudo kid-setup kidname --schedule 15:00-19:30     # only between these times (same day)
-sudo kid-setup kidname --no-limit                 # remove the screen-time limit
-```
+   ```bash
+   sudo kid-setup kidname --url 'https://example.com/settings.json'
+   ```
 
-Running `kid-setup` without a limit flag never changes screen time, so limits
-you set in the Parental Controls app survive. `malcontent` sets one kind of
-limit at a time. For a daily limit **and** a bedtime together, or a schedule
-past midnight, use the Parental Controls app (Screen Time page) instead
+   To apply just the lockdown or update the app filter, run `sudo kid-setup
+   kidname` without `--url`. This doesn't change the existing `kid-limits`
+   configuration. Changing the screen-time limits goes through the policy json.
 
 3. Have the child log out and in again.
 

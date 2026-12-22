@@ -54,7 +54,7 @@ LIMIT_TYPE_DAILY = 2
 
 
 class SyncError(Exception):
-    """Any failure that keeps the stored policy and the current limits."""
+    """An expected failure while loading or applying a policy."""
 
 
 def log(level: str, msg: str) -> None:
@@ -126,7 +126,9 @@ def read_config(
     try:
         text = config_file.read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise SyncError(f"{config_file} does not exist; deployers create it") from None
+        raise SyncError(
+            f"{config_file} does not exist; run kid-setup with --url"
+        ) from None
     except (OSError, UnicodeDecodeError) as e:
         raise SyncError(f"cannot read {config_file}: {e}") from None
 
@@ -214,7 +216,7 @@ def validate_file(data: bytes) -> Policy:
     """Strictly validate a settings file, any problem is fatal"""
     try:
         raw = json.loads(data)
-    except (ValueError, UnicodeDecodeError) as e:
+    except (ValueError, RecursionError) as e:
         _fail(f"not valid JSON: {e}")
     if not isinstance(raw, dict):
         _fail("top level must be an object")
@@ -494,53 +496,83 @@ def apply_today(
     today: Today,
     bus: SessionLimitsBus,
     *,
+    commit_policy: Callable[[], None] | None = None,
     log_fn: Callable[[str, str], None] = log,
 ) -> None:
-    """Make the SessionLimits properties of the kid match today's values.
+    """Apply and verify today's limits before committing a new cached policy.
 
-    Compares against what is currently on the bus and writes only what differs:
-    DailySchedule first, DailyLimit next, LimitType last (the type last so the
-    enforcement never sees a limit without its values). Then reads everything
-    back and raises SyncError if the bus does not reflect what was written.
+    AccountsService writes are separate calls. If a call, read-back, or policy
+    commit fails, restore the previous native values as far as the bus allows.
     """
-    obj = user_object_path(kid_uid)
     current = bus.read(kid_uid)
-
-    schedule_wanted = today.schedule if today.limit_type & LIMIT_TYPE_SCHEDULE else None
-    daily_wanted = today.daily_limit if today.limit_type & LIMIT_TYPE_DAILY else None
-
-    changed = (
-        current.limit_type != today.limit_type
-        or (schedule_wanted is not None and current.schedule != schedule_wanted)
-        or (daily_wanted is not None and current.daily_limit != daily_wanted)
+    wanted = NativeProperties(
+        limit_type=today.limit_type,
+        schedule=today.schedule if today.schedule is not None else current.schedule,
+        daily_limit=today.daily_limit
+        if today.daily_limit is not None
+        else current.daily_limit,
     )
-    if not changed:
-        return
+    start, end = wanted.schedule
+    # Write values before enabling them with LimitType.
+    updates: tuple[tuple[str, str, Callable[[NativeProperties], None]], ...] = (
+        (
+            "schedule",
+            f"DailySchedule set to {hhmm(start // 60)}-{hhmm(end // 60)}",
+            lambda props: bus.set_schedule(kid_uid, *props.schedule),
+        ),
+        (
+            "daily_limit",
+            f"DailyLimit set to {wanted.daily_limit // 60} minutes",
+            lambda props: bus.set_daily_limit(kid_uid, props.daily_limit),
+        ),
+        (
+            "limit_type",
+            f"LimitType set to {wanted.limit_type}",
+            lambda props: bus.set_limit_type(kid_uid, props.limit_type),
+        ),
+    )
+    attempted = []
+    try:
+        for update in updates:
+            attr, _, setter = update
+            if getattr(current, attr) != getattr(wanted, attr):
+                # A call can fail after AccountsService changed the value.
+                attempted.append(update)
+                setter(wanted)
+        if attempted:
+            actual = bus.read(kid_uid)
+            if actual != wanted:
+                raise SyncError(
+                    f"read-back mismatch on {user_object_path(kid_uid)}: {actual}"
+                )
+        if commit_policy is not None:
+            commit_policy()
+    except SyncError:
+        if attempted:
+            try:
+                actual = bus.read(kid_uid)
+            except SyncError:
+                actual = None
+            for attr, _, setter in attempted:
+                if actual is not None and getattr(actual, attr) == getattr(
+                    current, attr
+                ):
+                    continue
+                try:
+                    setter(current)
+                except SyncError as e:
+                    log_fn("error", f"rollback could not restore {attr}: {e}")
+            try:
+                if bus.read(kid_uid) != current:
+                    raise SyncError("previous limits do not match read-back")
+            except SyncError as e:
+                log_fn("error", f"could not verify rollback: {e}")
+            else:
+                log_fn("info", "previous native limits restored")
+        raise
 
-    if schedule_wanted is not None and current.schedule != schedule_wanted:
-        bus.set_schedule(kid_uid, schedule_wanted[0], schedule_wanted[1])
-        log_fn(
-            "info",
-            f"DailySchedule set to "
-            f"{hhmm(schedule_wanted[0] // 60)}-{hhmm(schedule_wanted[1] // 60)}",
-        )
-    if daily_wanted is not None and current.daily_limit != daily_wanted:
-        bus.set_daily_limit(kid_uid, daily_wanted)
-        log_fn("info", f"DailyLimit set to {daily_wanted // 60} minutes")
-    if current.limit_type != today.limit_type:
-        bus.set_limit_type(kid_uid, today.limit_type)
-        log_fn("info", f"LimitType set to {today.limit_type}")
-
-    new = bus.read(kid_uid)
-    if (
-        new.limit_type != today.limit_type
-        or (schedule_wanted is not None and new.schedule != schedule_wanted)
-        or (daily_wanted is not None and new.daily_limit != daily_wanted)
-    ):
-        raise SyncError(
-            f"read-back mismatch on {obj}: got LimitType {new.limit_type}, "
-            f"DailySchedule {new.schedule}, DailyLimit {new.daily_limit}"
-        )
+    for _, message, _ in attempted:
+        log_fn("info", message)
 
 
 class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
@@ -608,16 +640,23 @@ class KidLimits:
                 )
 
         stored = load_state(self.state_file, log_fn=self.log_fn)
-        if new_policy is not None and new_policy != stored:
-            write_state(new_policy, self.state_file)
-            self.log_fn("info", f"stored new policy in {self.state_file}")
-            stored = new_policy
-        if stored is None:
+        policy = new_policy if new_policy is not None else stored
+        if policy is None:
             raise SyncError("no valid stored policy; nothing to apply")
 
-        today_date = self.today_fn()
-        today = compute_today(stored, today_date)
-        apply_today(uid, today, self.bus, log_fn=self.log_fn)
+        today = compute_today(policy, self.today_fn())
+        policy_changed = policy != stored
+        apply_today(
+            uid,
+            today,
+            self.bus,
+            commit_policy=(lambda: write_state(policy, self.state_file))
+            if policy_changed
+            else None,
+            log_fn=self.log_fn,
+        )
+        if policy_changed:
+            self.log_fn("info", f"stored new policy in {self.state_file}")
 
     def get(self) -> None:
         """Print the stored policy, today's derived values, and native bus properties."""
@@ -657,7 +696,7 @@ class KidLimits:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="kid-limits",
-        description="Apply the kid's screen-time policy from Home Assistant.",
+        description="Apply the kid's screen-time policy from served json",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     sync = commands.add_parser("sync", help="fetch, store and apply today's policy")

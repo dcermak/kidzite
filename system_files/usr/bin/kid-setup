@@ -1,17 +1,14 @@
 #!/usr/bin/bash
 # kid-setup: lock down an existing Standard (non-admin) account.
 #
-#   sudo kid-setup USERNAME                          app filter + desktop lockdown
-#                                                    (screen-time limits are left as they are)
-#   sudo kid-setup USERNAME --daily-limit MINUTES    ...and set a daily screen-time limit
-#   sudo kid-setup USERNAME --schedule HH:MM-HH:MM   ...and set allowed hours (same day)
-#   sudo kid-setup USERNAME --no-limit               ...and remove any screen-time limit
+#   sudo kid-setup USERNAME                  app filter + desktop lockdown
+#   sudo kid-setup USERNAME --url HTTPS_URL  also configure the kid-limits service
 #
 # Safe to run again (for example after editing /etc/kidlock/blocked-apps.txt).
 set -euo pipefail
 
 usage() {
-    echo "usage: sudo kid-setup USERNAME [--daily-limit MINUTES | --schedule HH:MM-HH:MM | --no-limit]" >&2
+    echo "usage: sudo kid-setup USERNAME [--url HTTPS_URL]" >&2
     exit 1
 }
 
@@ -21,36 +18,24 @@ trap 'echo "kid-setup stopped during: $STEP. Later steps were not applied. Fix t
 
 [[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }
 command -v malcontent-client >/dev/null || { echo "malcontent-client not found (package malcontent-tools)." >&2; exit 1; }
-KID="${1:-}"; [[ -n "$KID" ]] || usage; shift
+KID="${1:-}"
+[[ "$KID" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || usage
+shift
 
-# HH:MM, 00:00-23:59 -> minutes since midnight
-to_minutes() {
-    [[ "$1" =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]] || return 1
-    echo $(( 10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]} ))
-}
-
-LIMIT_ARGS=()
-case "${1:-}" in
-    "") ;;
-    --daily-limit)
-        [[ "${2:-}" =~ ^[0-9]+$ ]] || usage
-        MINUTES=$(( 10#$2 ))
-        (( MINUTES >= 1 && MINUTES <= 1440 )) || { echo "--daily-limit must be 1-1440 minutes." >&2; exit 1; }
-        LIMIT_ARGS=(daily-limit --daily-limit "$(( MINUTES * 60 ))") ;;
-    --schedule)
-        [[ "${2:-}" =~ ^([^-]+)-([^-]+)$ ]] || usage
-        START="${BASH_REMATCH[1]}"; END="${BASH_REMATCH[2]}"
-        S=$(to_minutes "$START") || { echo "Invalid start time '$START' (use HH:MM, 00:00-23:59)." >&2; exit 1; }
-        E=$(to_minutes "$END")   || { echo "Invalid end time '$END' (use HH:MM, 00:00-23:59)." >&2; exit 1; }
-        (( S < E )) || { echo "Start must be before end on the same day. Use the Parental Controls app for anything else." >&2; exit 1; }
-        LIMIT_ARGS=(daily-schedule --start-time "$START" --end-time "$END") ;;
-    --no-limit)
-        LIMIT_ARGS=(none) ;;
-    *) usage ;;
-esac
+URL=""
+if (( $# != 0 )); then
+    [[ $# -eq 2 && "$1" == --url ]] || usage
+    URL="$2"
+    # Require a host and reject whitespace/control characters before writing key=value lines.
+    if [[ ! "$URL" =~ ^https://[^/?#[:space:][:cntrl:]]+ || "$URL" =~ [[:space:][:cntrl:]] ]]; then
+        echo "--url requires an HTTPS settings URL with a host and no whitespace." >&2
+        exit 1
+    fi
+fi
 
 # --- Safety checks -----------------------------------------------------------
-if ! id "$KID" >/dev/null 2>&1; then
+# id also accepts a numeric UID. Require the exact account name for KID=.
+if [[ "$(id -un "$KID" 2>/dev/null)" != "$KID" ]]; then
     echo "User '$KID' does not exist. Create it first in Settings > System > Users as a Standard user." >&2
     exit 1
 fi
@@ -63,7 +48,8 @@ if (( KID_UID < 1000 )); then
     echo "Refusing: '$KID' is a system account (uid $KID_UID)." >&2
     exit 1
 fi
-if id -nG "$KID" | tr ' ' '\n' | grep -qx wheel; then
+KID_GROUPS="$(id -nG "$KID")"
+if [[ " $KID_GROUPS " == *" wheel "* ]]; then
     echo "Refusing: '$KID' is an administrator (in group wheel). Make it a Standard user first." >&2
     exit 1
 fi
@@ -126,12 +112,22 @@ chmod 0644 "$SSHD_DROPIN"
 systemctl reload sshd 2>/dev/null || true
 echo "ssh: '$KID' denied in $SSHD_DROPIN"
 
-# --- 4. Screen time (only when a limit flag was given) ------------------------
-STEP="screen-time limit"
-if (( ${#LIMIT_ARGS[@]} )); then
-    malcontent-client set-session-limits -n "$KID" "${LIMIT_ARGS[@]}"
+# --- 4. Configure the screen-time service -----------------------------------
+if [[ -n "$URL" ]]; then
+    STEP="kid-limits configuration"
+    (
+        umask 077
+        tmp=$(mktemp /etc/.kid-limits.conf.XXXXXX)
+        trap 'rm -f -- "$tmp"' EXIT
+        printf 'KID=%s\nURL=%s\n' "$KID" "$URL" > "$tmp"
+        chown root:root "$tmp"
+        chmod 0600 "$tmp"
+        mv -fT -- "$tmp" /etc/kid-limits.conf
+    )
+    echo "Screen-time settings URL saved to /etc/kid-limits.conf."
+    STEP="queue kid-limits sync"
+    systemctl start --no-block kid-limits.service
 fi
-malcontent-client get-session-limits -n "$KID" || true
 
 trap - ERR
 echo

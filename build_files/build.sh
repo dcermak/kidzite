@@ -64,6 +64,7 @@ done
 # bootc and rpm-ostree run as root; a Standard account gets "Permission denied".
 chgrp wheel /usr/bin/podman
 chmod 0750 /usr/bin/podman
+systemctl mask podman.socket podman.service
 
 # 3. Signature verification for updates of THIS image.
 #    The template's CI signs with cosign in the legacy format; these two files make the
