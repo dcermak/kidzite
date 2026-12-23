@@ -463,6 +463,17 @@ test-kid-limits:
     # Unit tests for kid-limits (Python)
     python3 -B -m unittest -v tests/test_kid_limits.py
 
+# Takes an unmodified timeLimitsManager.js from the target GNOME Shell version
+# (the image build runs the same test against the actual installed module).
+test-gnome-screen-time-recovery source:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    cp {{ quote(source) }} "$tmp"
+    patch --batch --forward --fuzz=0 "$tmp" build_files/gnome-screen-time-recovery.patch
+    gjs -m build_files/test-gnome-screen-time-recovery.mjs "$tmp"
+
 test-extension:
     #!/usr/bin/env bash
     set -eoux pipefail

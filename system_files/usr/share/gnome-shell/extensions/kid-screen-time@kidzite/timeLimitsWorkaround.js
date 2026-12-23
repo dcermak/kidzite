@@ -60,6 +60,7 @@ export function installTimeLimitsWorkaround(manager) {
     function (...args) {
       const estimate = this._estimatedTimes;
       if (
+        !this._starting &&
         this.parentalControlsSessionLimitsEnabled &&
         this._userState === USER_STATE_INACTIVE &&
         this._loginUser &&
@@ -110,6 +111,7 @@ export function installTimeLimitsWorkaround(manager) {
   const restoreUpdateUserState = override(manager, "_updateUserState", (original) =>
     async function (...args) {
       if (
+        !this._starting &&
         this._loginUser &&
         shouldRefreshEstimatesOnActivation({
           parentalControlsEnabled: this.parentalControlsSessionLimitsEnabled,

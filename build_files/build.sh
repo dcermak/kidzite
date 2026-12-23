@@ -35,7 +35,11 @@ dnf5 install -y \
     plymouth-theme-spinner \
     openssh-server \
     jq \
-    emacs-nw
+    emacs-nw \
+    glib2-devel \
+    patch
+
+bash /ctx/install-gnome-screen-time-recovery.sh /ctx
 
 # Remove Distrobox, Toolbox, Lutris, Bazaar
 TO_REMOVE=()

@@ -125,6 +125,16 @@ test('activation waits for refreshed estimates and shares an in-flight idle refr
     ]);
 });
 
+test('the extension leaves startup estimates to history recovery', async t => {
+    const manager = install(t);
+    manager._starting = true;
+    manager._updateState();
+    manager.logindState = USER_STATE_ACTIVE;
+    await manager._updateUserState(false);
+    assert.equal(manager._userState, USER_STATE_ACTIVE);
+    assert.equal(manager.requests, 0);
+});
+
 test('activation after suspend refreshes without an in-flight idle check', async t => {
     const manager = install(t);
     manager.logindState = USER_STATE_ACTIVE;

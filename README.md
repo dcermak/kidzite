@@ -18,6 +18,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
 | Signature policy | `/etc/containers/policy.json`, `registries.d/kidzite.yaml`, `/etc/pki/containers/kidzite.pub` | Laptop only accepts updates signed with the repo key |
 | kid-limits | `/usr/libexec/kid-limits`, `kid-limits.service`, `kid-limits.timer` | Fetches the screen-time policy from an external source every 60 s (see [kid-limits](#kid-limits)) |
+| GNOME screen-time recovery | `build_files/gnome-screen-time-recovery.patch` | Preserves recorded usage after crashes and reboots without counting downtime (see [Screen-time recovery](#screen-time-recovery)) |
 | BenBox branding | `build_files/build.sh`, `system_files/usr/share/benbox/` | OS shows up as **BenBox** everywhere; custom logo at boot and on the login screen (see below) |
 
 ## BenBox branding
@@ -81,6 +82,26 @@ Read the current limits via:
 ```bash
 sudo /usr/libexec/kid-limits get
 ```
+
+### Screen-time recovery
+
+GNOME Shell saves its session transitions in
+`~/.local/share/gnome-shell/session-active-history.json`. An interrupted Shell
+can leave the history ending in `ACTIVE`. Without recovery, the next Shell
+instance can send malcontent a usage span that includes time between sessions.
+
+Kidzite patches GNOME Shell to checkpoint the current active interval every 30
+seconds while parental session limits are enabled. It treats the lock screen
+as inactive even if logind still reports the user as not idle. After any Shell
+restart, including a crash on the same boot, the new instance closes an
+unfinished span at its last valid checkpoint. If there is no checkpoint, it
+drops the unmatched start. It submits completed spans to malcontent before
+asking for the first limit estimate. This preserves recorded usage but cannot
+restore activity since the last checkpoint or remove an inflated span malcontent
+already stored.
+
+The image build applies and tests the patch against the installed GNOME Shell.
+The systemd user unit loads the patched module before extensions start.
 
 ### kid-screen-time extension
 
