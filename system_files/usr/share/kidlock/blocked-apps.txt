@@ -11,6 +11,7 @@
 # can't run it anyway
 /usr/bin/bbrew-helper
 /usr/bin/cardwire-gui
+/usr/bin/emacs
 
 # Admin tools. Most ask for an admin password before changing anything
 /usr/bin/firewall-config
