@@ -467,7 +467,7 @@ test-extension:
     #!/usr/bin/env bash
     set -eoux pipefail
     # Unit tests for the kid-screen-time extension logic (plain Node)
-    node tests/kidLimitsCore.test.js
+    node --test tests/kidLimitsCore.test.js tests/timeLimitsWorkaround.test.js
 
     # Translations: every source in POTFILES.in must exist, po/de.po must cover
     # every msgid in the pot file, and the compiled catalog must exist

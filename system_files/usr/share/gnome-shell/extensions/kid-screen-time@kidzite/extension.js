@@ -5,7 +5,15 @@
 // returns the time at which GNOME Shell locks the session. The menu shows
 // today's policy from /var/lib/kid-limits/state.json (root-owned, 0644), the
 // same file the kid-limits helper applies to AccountsService. The extension
-// is display-only: no private shell internals, no D-Bus calls of its own.
+// has no D-Bus calls of its own.
+//
+// The one exception to being display-only is a narrowly scoped workaround for
+// GNOME Shell issue #9544: TimeLimitsManager caches an absolute
+// currentSessionEnd and does not refresh it on resume, so it can lock with
+// time still remaining. The same stale estimate can expire while the machine
+// is idle but awake. The workaround refreshes the estimate on activation and
+// before enforcing an expired prediction while idle. It runs on the lock
+// screen; the indicator and extra warnings do not.
 //
 // Warnings at 15 and 5 minutes left are added on top of GNOME's own 60 s
 // warning. If the shell breaks this extension, GNOME disables it and the kid
@@ -28,6 +36,7 @@ import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import * as MessageTray from "resource:///org/gnome/shell/ui/messageTray.js";
 
 import * as Core from "./kidLimitsCore.js";
+import { installTimeLimitsWorkaround } from "./timeLimitsWorkaround.js";
 
 const STATE_FILE = "/var/lib/kid-limits/state.json";
 
@@ -102,15 +111,17 @@ export default class KidScreenTimeExtension extends Extension {
     this._limitTimeId = 0;
     this._limitEnabledId = 0;
     this._stateId = 0;
+    this._sessionModeId = 0;
     this._tickId = 0;
     this._menuOpenId = 0;
+    this._indicator = null;
+    this._restoreTimeLimits = null;
     this._file = Gio.File.new_for_path(STATE_FILE);
     this._notifier = new ScreenTimeNotifier();
-    this._indicator = new KidScreenTimeIndicator();
-    Main.panel.addToStatusArea(INDICATOR_ROLE, this._indicator);
 
     const manager = Main.timeLimitsManager;
     if (manager) {
+      this._restoreTimeLimits = installTimeLimitsWorkaround(manager);
       this._limitTimeId = manager.connect("notify::daily-limit-time", () =>
         this._updateCountdown(),
       );
@@ -123,6 +134,23 @@ export default class KidScreenTimeExtension extends Extension {
       );
     }
 
+    this._sessionModeId = Main.sessionMode.connect("updated", () =>
+      this._syncIndicator(),
+    );
+    this._syncIndicator();
+  }
+
+  _syncIndicator() {
+    if (Main.sessionMode.isLocked) {
+      this._destroyIndicator();
+      this._notifier.dismiss();
+      return;
+    }
+
+    if (this._indicator) return;
+
+    this._indicator = new KidScreenTimeIndicator();
+    Main.panel.addToStatusArea(INDICATOR_ROLE, this._indicator);
     this._menuOpenId = this._indicator.menu.connect(
       "open-state-changed",
       (_menu, isOpen) => {
@@ -143,11 +171,27 @@ export default class KidScreenTimeExtension extends Extension {
     this._updateMenu();
   }
 
-  disable() {
+  _destroyIndicator() {
     if (this._tickId !== 0) {
       GLib.source_remove(this._tickId);
       this._tickId = 0;
     }
+
+    if (this._indicator?.menu && this._menuOpenId !== 0)
+      this._indicator.menu.disconnect(this._menuOpenId);
+    this._menuOpenId = 0;
+
+    this._indicator?.destroy();
+    this._indicator = null;
+  }
+
+  disable() {
+    if (this._sessionModeId !== 0) {
+      Main.sessionMode.disconnect(this._sessionModeId);
+      this._sessionModeId = 0;
+    }
+    this._restoreTimeLimits?.();
+    this._restoreTimeLimits = null;
 
     const manager = Main.timeLimitsManager;
     if (manager) {
@@ -159,15 +203,9 @@ export default class KidScreenTimeExtension extends Extension {
     this._limitEnabledId = 0;
     this._stateId = 0;
 
-    if (this._indicator?.menu && this._menuOpenId !== 0)
-      this._indicator.menu.disconnect(this._menuOpenId);
-    this._menuOpenId = 0;
-
+    this._destroyIndicator();
     this._notifier?.destroy();
     this._notifier = null;
-
-    this._indicator?.destroy();
-    this._indicator = null;
     this._file = null;
   }
 
@@ -255,9 +293,13 @@ class ScreenTimeNotifier {
     this._source.addNotification(notification);
   }
 
-  destroy() {
-    this._fired.clear();
+  dismiss() {
     this._source?.destroy();
     this._source = null;
+  }
+
+  destroy() {
+    this.reset();
+    this.dismiss();
   }
 }

@@ -90,6 +90,14 @@ left: a countdown in the top bar ("1:12 left", "Locked" once the limit is
 reached) and a menu with today's allowed hours, daily limit and any extra time
 from `state.json`.
 
+To work around GNOME Shell issue
+[#9544](https://gitlab.gnome.org/GNOME/gnome-shell/-/issues/9544), the extension
+refreshes the screen-time estimate before GNOME marks the session active on
+resume. If GNOME's timer expires while the machine is awake but idle, the
+extension also refreshes the estimate before GNOME decides whether to lock.
+GNOME still enforces the daily allowance and bedtime. The workaround runs on
+the lock screen without showing the indicator or extra warnings.
+
 Maintenance recipes: `just i18n-pot`, `just i18n-update`, `just i18n-compile`
 
 If a GNOME update breaks the extension, GNOME turns it off and the child loses

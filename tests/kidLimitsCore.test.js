@@ -266,6 +266,39 @@ test('computeToday returns null without a policy', () => {
     assert.equal(Core.computeToday(null, new Date()), null);
 });
 
+// ------------------------------------------- shouldRefreshEstimatesOnActivation
+
+test('shouldRefreshEstimatesOnActivation fires only when becoming active with limits on', () => {
+    const active = Core.USER_STATE_ACTIVE;
+    const inactive = Core.USER_STATE_INACTIVE;
+
+    assert.equal(Core.shouldRefreshEstimatesOnActivation({
+        parentalControlsEnabled: true,
+        currentUserState: inactive,
+        newUserState: active,
+    }), true);
+    assert.equal(Core.shouldRefreshEstimatesOnActivation({
+        parentalControlsEnabled: false,
+        currentUserState: inactive,
+        newUserState: active,
+    }), false);
+    assert.equal(Core.shouldRefreshEstimatesOnActivation({
+        parentalControlsEnabled: true,
+        currentUserState: active,
+        newUserState: active,
+    }), false);
+    assert.equal(Core.shouldRefreshEstimatesOnActivation({
+        parentalControlsEnabled: true,
+        currentUserState: inactive,
+        newUserState: inactive,
+    }), false);
+    assert.equal(Core.shouldRefreshEstimatesOnActivation({
+        parentalControlsEnabled: true,
+        currentUserState: undefined,
+        newUserState: active,
+    }), false);
+});
+
 // -------------------------------------------------------------------- menuRows
 
 test('menuRows shows hours and minutes', () => {
