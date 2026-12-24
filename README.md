@@ -15,6 +15,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | Removed packages | `build_files/build.sh` | Removes Bazzite Portal, Tailscale, GNOME Web, unused admin tools, and other apps listed in the build script. Keeps the firewall, disk service, and update stack. |
 | System flatpaks | `system_files/usr/share/flatpak/preinstall.d/`, `kidzite-flatpak-preinstall.service` | Installs the flatpaks from the `.preinstall` files into the system installation on boot |
 | Podman admin-only | `build_files/build.sh` | `/usr/bin/podman` runs only for root and the `wheel` group |
+| Bazzite recipes admin-only | `build_files/build.sh` | Only root and the `wheel` group can use the shipped recipe catalog, `ujust`, and `ujust-picker`. Plain `just` still works. |
 | Admin-only actions | `/usr/share/polkit-1/rules.d/00-kidlock-*.rules` | Standard accounts cannot manage Bazzite update services, run direct rpm-ostree upgrades or repository refreshes, request a firmware or boot menu restart, or change system Flatpak remotes. Admin accounts must authenticate. Ordinary reboot and Flatpak updates keep their existing policy. |
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |

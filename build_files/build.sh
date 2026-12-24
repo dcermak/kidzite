@@ -59,21 +59,28 @@ if (( ${#TO_REMOVE[@]} )); then
     dnf5 remove -y "${TO_REMOVE[@]}"
 fi
 
-# also delete the bazaar gnome shell extension
-rm -rf /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io
-
 # Remove the privileged login hook and Waydroid files layered in by Bazzite.
 bash /ctx/remove-bazzite-privileged-helpers.sh /
 
-# These Portal, installer and Cockpit files are layered in by Bazzite.
-rm -rf /usr/share/yafti
+# Remove Bazzite files left behind by removed or unused features.
+rm -rf \
+    /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io \
+    /usr/share/ublue-os/announcements \
+    /usr/share/ublue-os/bazaar \
+    /usr/share/yafti
 rm -f \
     /etc/skel/.config/autostart/bazzite-portal.desktop \
+    /etc/xdg/autostart/bazzite-announcement.desktop \
+    /usr/bin/bruh \
     /usr/bin/distroshelf-helper \
     /usr/bin/warehouse-helper \
     /usr/bin/missioncenter-helper \
+    /usr/libexec/bazzite-announcement \
     /usr/lib/systemd/system/cockpit.service \
-    /usr/share/containers/systemd/cockpit-container.container
+    /usr/share/containers/systemd/cockpit-container.container \
+    /{etc,usr/lib}/systemd/system/multi-user.target.wants/{bazzite-libvirtd-setup,incus-workaround}.service \
+    /usr/lib/systemd/system/{bazzite-libvirtd-setup,incus-workaround}.service \
+    /usr/lib/tmpfiles.d/{bazzite-libvirt,incus-workaround}.conf
 
 # Homebrew comes from the Bazzite base image, not from an RPM. Mask its units
 # and remove the payload, shell hooks, menu entries and Brewfiles. An already
@@ -94,8 +101,7 @@ rm -f \
     /usr/lib/systemd/system-preset/01-homebrew.preset \
     /usr/share/applications/bbrew.desktop \
     /usr/bin/bbrew-helper \
-    /usr/share/ublue-os/bbrew.png \
-    /usr/share/ublue-os/announcements/sunshine-brew.msg.json
+    /usr/share/ublue-os/bbrew.png
 rm -rf /usr/share/ublue-os/homebrew
 
 # Fail if removing tools also drops a component the image needs to keep.
@@ -120,6 +126,20 @@ if [[ -e /usr/bin/bazzite-rollback-helper ]]; then
     chgrp wheel /usr/bin/bazzite-rollback-helper
     chmod 0750 /usr/bin/bazzite-rollback-helper
 fi
+
+# Restrict the Bazzite recipe catalog as well as its launchers: the fish alias
+# invokes just with the catalog directly. Keep generic just, ugum, and the
+# shared /usr/lib/ujust library available to other tools.
+for p in /usr/bin/ujust /usr/bin/ujust-picker /usr/share/ublue-os/justfile /usr/share/ublue-os/just; do
+    if [[ -L "$p" ]]; then
+        echo "ERROR: refusing to change permissions through unexpected symlink $p" >&2
+        exit 1
+    fi
+    if [[ -e "$p" ]]; then
+        chown root:wheel "$p"
+        chmod u=rwX,g=rX,o= "$p"
+    fi
+done
 
 # 3. Signature verification for updates of THIS image.
 #    The template's CI signs with cosign in the legacy format; these two files make the
