@@ -456,7 +456,7 @@ lint:
     ruff format --check system_files/usr/libexec/kid-limits tests/test_kid_limits.py
     just test-kid-limits
     just test-extension
-    just test-clock-policy
+    just test-polkit
 
 test-kid-limits:
     #!/usr/bin/env bash
@@ -491,8 +491,8 @@ test-extension:
     msgcmp po/de.po po/kid-screen-time.pot
     test -f system_files/usr/share/gnome-shell/extensions/kid-screen-time@kidzite/locale/de/LC_MESSAGES/kid-screen-time@kidzite.mo
 
-test-clock-policy:
-    node --test tests/clockPolicy.test.js
+test-polkit:
+    node --test tests/clockPolicy.test.js tests/updatePolicy.test.js
 
 # Runs shfmt on all Bash scripts
 format:

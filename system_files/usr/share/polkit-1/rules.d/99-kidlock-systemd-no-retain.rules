@@ -1,0 +1,13 @@
+// systemd shares manage-units authorizations across units. An authorization for
+// manage-unit-files also implies manage-units. Disable caching in the default
+// case so an authorization for another unit cannot carry over to uupd.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "root")
+        return;
+
+    switch (action.id) {
+    case "org.freedesktop.systemd1.manage-units":
+    case "org.freedesktop.systemd1.manage-unit-files":
+        return polkit.Result.AUTH_ADMIN;
+    }
+});

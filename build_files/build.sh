@@ -44,9 +44,10 @@ dnf5 install -y \
 
 bash /ctx/install-gnome-screen-time-recovery.sh /ctx
 
-# Remove Distrobox, Toolbox, Lutris, Bazaar
+# Remove Distrobox, Toolbox, Lutris, Bazaar and the Bazzite Updater GUI
+# and pip + npm, don't tempt the kid with pip & npm
 TO_REMOVE=()
-for p in distrobox toolbox lutris bazaar waydroid; do
+for p in distrobox toolbox lutris bazaar waydroid bazzite-updater python3-pip nodejs-npm; do
     rpm -q "$p" >/dev/null 2>&1 && TO_REMOVE+=("$p")
 done
 if (( ${#TO_REMOVE[@]} )); then
@@ -95,6 +96,14 @@ done
 chgrp wheel /usr/bin/podman
 chmod 0750 /usr/bin/podman
 systemctl mask podman.socket podman.service
+
+# bazzite-rollback-helper is a plain shell script wrapping rpm-ostree rebase and
+# rollback. It comes from the Bazzite base image, not from an RPM. Restrict it to
+# the admin group; rpm-ostree itself still requires admin authentication.
+if [[ -e /usr/bin/bazzite-rollback-helper ]]; then
+    chgrp wheel /usr/bin/bazzite-rollback-helper
+    chmod 0750 /usr/bin/bazzite-rollback-helper
+fi
 
 # 3. Signature verification for updates of THIS image.
 #    The template's CI signs with cosign in the legacy format; these two files make the

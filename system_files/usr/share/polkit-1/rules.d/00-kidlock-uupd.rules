@@ -1,0 +1,11 @@
+// Run before uupd.rules, which grants these actions without authentication.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user === "root")
+        return;
+
+    switch (action.lookup("unit")) {
+    case "uupd.service":
+    case "uupd-manual.service":
+        return subject.isInGroup("wheel") ? polkit.Result.AUTH_ADMIN : polkit.Result.NO;
+    }
+});

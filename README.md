@@ -12,9 +12,10 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | dconf database `kid` | `/etc/dconf/db/kid.d/` | Lockdown for **child accounts only** (see below) |
 | `kid-setup` | `/usr/bin/kid-setup` | Applies everything per-user on the laptop |
 | Default block list | `/usr/share/kidlock/blocked-apps.txt` | Flatseal, Warehouse, Extension Manager, DistroShelf, etc |
-| Removed packages | `build_files/build.sh` | Distrobox, Toolbox, Lutris, Bazaar. The build stops if bootc, rpm-ostree, Podman or Flatpak go missing |
+| Removed packages | `build_files/build.sh` | Distrobox, Toolbox, Lutris, Bazaar, Bazzite Updater (System Updater). The build stops if bootc, rpm-ostree, Podman or Flatpak go missing, or if bazzite-updater is still installed |
 | System flatpaks | `system_files/usr/share/flatpak/preinstall.d/`, `kidzite-flatpak-preinstall.service` | Installs the flatpaks from the `.preinstall` files into the system installation on boot |
 | Podman admin-only | `build_files/build.sh` | `/usr/bin/podman` runs only for root and the `wheel` group |
+| Updates admin-only | `build_files/build.sh`, `system_files/usr/share/polkit-1/rules.d/00-kidlock-uupd.rules` | Bazzite Updater is removed and `/usr/bin/bazzite-rollback-helper` runs only for root and `wheel`. Polkit denies standard accounts access to manage update services and requires admin authentication for `wheel` accounts. |
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
 | System clock admin-only | `/usr/share/polkit-1/rules.d/00-kidlock-timedate.rules` | Standard accounts cannot change the system clock, time zone, hardware clock mode, or automatic time sync |
@@ -226,7 +227,10 @@ BIOS/UEFI admin password, booting from USB off
 - [ ] The child cannot change the date, time, time zone, or automatic time sync in Settings > System > Date & Time. Check that the controls remain available to the admin.
 - [ ] `distrobox` isn't found; `podman` gives "Permission denied"
 - [ ] `brew` is not installed (`command -v brew` prints nothing and `/home/linuxbrew` is gone)
-- [ ] On your admin account: `podman --version` works, and `rpm-ostree status` shows this image
+- [ ] "System Updater" is not in the menu (`command -v bazzite-updater` prints nothing)
+- [ ] In the child's terminal, `bazzite-rollback-helper current` gives "Permission denied" and `systemctl start uupd-manual.service` is denied without an authentication prompt
+- [ ] On your admin account, `systemctl --no-ask-password start uupd-manual.service` is denied and `systemctl start uupd-manual.service` requires authentication
+- [ ] On your admin account: `podman --version` works, `rpm-ostree status` shows this image, and `bazzite-rollback-helper current` works
 - [ ] On your account after the first update: `systemctl status uupd` shows no errors about Distrobox
 - [ ] `gsettings set org.gnome.shell development-tools true` has no effect (key locked)
 - [ ] Ctrl+Alt+F3…F6: no login prompt
