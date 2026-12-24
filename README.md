@@ -186,6 +186,7 @@ sudo systemctl start fapolicyd.service
 ```
 
 This leaves the screen-time URL unchanged unless you also pass `--url`.
+Rerun it after an image upgrade so the rule file gets the current exceptions.
 A fresh image starts the service in permissive mode. Check which filesystems
 the daemon watches with `sudo fapolicyd-cli --check-watch_fs`. Review decisions
 with `sudo journalctl -b -t fapolicyd`.
@@ -208,9 +209,15 @@ sed -i -E 's/^[[:space:]]*permissive[[:space:]]*=.*/permissive = 1/' /etc/fapoli
 
 Parent and unenrolled accounts have no app restrictions from this policy.
 The default Steam directory is an exception and can also run files the child
-places there. Other Steam libraries are not supported. The policy checks host
-file access. It does not sandbox interpreters or cover code that runs inside
-the Steam or Prism runtime namespaces.
+places there. Other Steam libraries are not supported. The policy checks file
+access by path, so a runtime that mounts its files under a path outside the
+Steam directory still needs a rule of its own: the Steam Linux Runtime preloads
+`extest/libextest.so` from `/usr/lib64` and `/usr/lib`, and those two
+directories are allowed explicitly. Flatpak payloads under `/var/lib/flatpak`,
+including Mission Center's `magpie` helper, are allowed as well. Shell scripts
+shipped in `/usr/bin` and `/usr/libexec`, such as `bazzite-steam`, can be
+executed directly: the policy only denies `execute`, so the child could already
+run them with `bash <script>`.
 
 Before removing a child account, remove its rule at
 `/etc/fapolicyd/rules.d/40-kidzite-<UID>.rules` so a reused numeric user ID
@@ -241,6 +248,7 @@ BIOS/UEFI admin password, booting from USB off
 - [ ] When time runs out the screen locks, also with a terminal open; try logging in again outside the allowed time
 - [ ] On your admin account: `sudo kid-setup` output shows the filter; `malcontent-client get-app-filter kidname`
 - [ ] With sshd enabled (`ujust ssh enable`): the admin account can SSH in, the kid account can't
+- [ ] With host app checks in enforcing mode: Mission Center opens and shows processes, Steam starts
 
 ## Known limits
 

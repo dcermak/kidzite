@@ -229,6 +229,19 @@ sed -i -E \
     -e 's/^[[:space:]]*allow_filesystem_mark[[:space:]]*=.*/allow_filesystem_mark = 0/' \
     "$FAPO_CONF"
 grep -qx 'permissive = 1' "$FAPO_CONF"
+# The uid rules are reached only after the trust rules, so every process start
+# in the child's session needs a subject lookup. The daemon warns about early
+# cache evictions once a session spawns processes in a burst (a crash-looping
+# helper or a Steam launch).
+for kv in 'subj_cache_size = 4099' 'obj_cache_size = 16381'; do
+    key=${kv%% =*}
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$FAPO_CONF"; then
+        sed -i -E "s/^[[:space:]]*${key}[[:space:]]*=.*/${kv}/" "$FAPO_CONF"
+    else
+        printf '%s\n' "$kv" >> "$FAPO_CONF"
+    fi
+    grep -qx "$kv" "$FAPO_CONF"
+done
 fapolicyd-cli --check-config
 systemctl --root=/ disable fapolicyd.service
 

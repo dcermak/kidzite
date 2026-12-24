@@ -2,5 +2,18 @@
 deny_log perm=any uid=@UID@ pattern=ld_so : all
 allow perm=any uid=@UID@ : dir=@STEAM@/
 allow perm=any uid=@UID@ : trust=1
+# Flatpak payloads (for example Mission Center's magpie helper) live under
+# /var/lib/flatpak and are not in the RPM trust database. The system-wide
+# installation directory is root-owned, so the child cannot swap the files.
+allow perm=any uid=@UID@ : dir=/var/lib/flatpak/
+# The Steam Linux Runtime preloads a probe library and reports it with its
+# in-namespace path, which the Steam directory exception cannot match.
+allow perm=open uid=@UID@ : dir=/usr/lib64/extest/
+allow perm=open uid=@UID@ : dir=/usr/lib/extest/
+# Image-shipped wrapper scripts such as /usr/bin/bazzite-steam are not in the
+# trust database. Denying only execute does not stop the child from running
+# them through "bash <script>", so allow direct execution as well.
+allow perm=execute uid=@UID@ : dir=/usr/bin/ ftype=text/x-shellscript
+allow perm=execute uid=@UID@ : dir=/usr/libexec/ ftype=text/x-shellscript
 deny_log perm=execute uid=@UID@ : all
 deny_log perm=open uid=@UID@ : ftype=application/x-sharedlib,application/x-executable,application/x-pie-executable,application/java-archive
