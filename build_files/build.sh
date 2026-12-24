@@ -44,10 +44,11 @@ dnf5 install -y \
 
 bash /ctx/install-gnome-screen-time-recovery.sh /ctx
 
-# Remove Distrobox, Toolbox, Lutris, Bazaar and the Bazzite Updater GUI
-# and pip + npm, don't tempt the kid with pip & npm
+# Remove Distrobox, Toolbox, Lutris, Bazaar, the Bazzite Updater GUI,
+# Waydroid and its LXC stack, and pip + npm.
 TO_REMOVE=()
-for p in distrobox toolbox lutris bazaar waydroid bazzite-updater python3-pip nodejs-npm; do
+for p in distrobox toolbox lutris bazaar bazzite-updater python3-pip nodejs-npm \
+    waydroid waydroid-selinux waydroid-nvidia lxc lxc-libs lxc-templates lxcfs; do
     rpm -q "$p" >/dev/null 2>&1 && TO_REMOVE+=("$p")
 done
 if (( ${#TO_REMOVE[@]} )); then
@@ -57,8 +58,8 @@ fi
 # also delete the bazaar gnome shell extension
 rm -rf /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io
 
-# waydroid is gone, no point in keeping this one around
-rm /usr/share/applications/waydroid-container-restart.desktop
+# Remove the privileged login hook and Waydroid files layered in by Bazzite.
+bash /ctx/remove-bazzite-privileged-helpers.sh /
 
 # Homebrew comes from the Bazzite base image, not from an RPM. Mask its units
 # and remove the payload, shell hooks, menu entries and Brewfiles. An already
