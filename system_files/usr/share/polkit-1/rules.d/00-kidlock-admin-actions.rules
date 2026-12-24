@@ -1,0 +1,16 @@
+// Run before vendor rules that can allow these actions without authentication.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "root")
+        return;
+
+    switch (action.id) {
+    case "org.freedesktop.login1.set-reboot-to-firmware-setup":
+    case "org.freedesktop.login1.set-reboot-to-boot-loader-menu":
+    case "org.freedesktop.login1.set-reboot-to-boot-loader-entry":
+    case "org.projectatomic.rpmostree1.upgrade":
+    case "org.projectatomic.rpmostree1.repo-refresh":
+    // ConfigureRemote changes system remotes. Leave repo maintenance alone.
+    case "org.freedesktop.Flatpak.configure-remote":
+        return subject.isInGroup("wheel") ? polkit.Result.AUTH_ADMIN : polkit.Result.NO;
+    }
+});

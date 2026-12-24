@@ -171,6 +171,16 @@ if (( PREPARE_APP_CHECKS )); then
     echo "App checks prepared for '$KID'. fapolicyd was not started or restarted."
 fi
 
+# Existing accounts may still have the Portal autostart copied from /etc/skel.
+# Remove it as the child so paths in their home are never followed as root.
+STEP="Bazzite Portal cleanup"
+KID_HOME=$(getent passwd "$KID" | cut -d: -f6)
+if [[ "$KID_HOME" == /* && "$KID_HOME" != / ]]; then
+    if ! runuser -u "$KID" -- /usr/bin/rm -f -- "$KID_HOME/.config/autostart/bazzite-portal.desktop"; then
+        echo "Warning: could not remove the old Bazzite Portal autostart for '$KID'." >&2
+    fi
+fi
+
 trap - ERR
 echo
 echo "Done. '$KID' must log out and back in for the desktop lockdown to apply."

@@ -44,11 +44,15 @@ dnf5 install -y \
 
 bash /ctx/install-gnome-screen-time-recovery.sh /ctx
 
-# Remove Distrobox, Toolbox, Lutris, Bazaar, the Bazzite Updater GUI,
-# Waydroid and its LXC stack, and pip + npm.
+# Remove unused installers, extra browsers, remote access and admin tools.
 TO_REMOVE=()
 for p in distrobox toolbox lutris bazaar bazzite-updater python3-pip nodejs-npm \
-    waydroid waydroid-selinux waydroid-nvidia lxc lxc-libs lxc-templates lxcfs; do
+    waydroid waydroid-selinux waydroid-nvidia lxc lxc-libs lxc-templates lxcfs \
+    bazzite-portal bazzite-portal-nightly gnome-search-yafti yafti \
+    tailscale epiphany epiphany-runtime gnome-browser-connector \
+    btrfs-assistant firewall-config input-remapper webapp-manager gnome-disk-utility \
+    cockpit cockpit-bridge cockpit-files cockpit-networkmanager cockpit-podman \
+    cockpit-storaged cockpit-system cockpit-ws cockpit-ws-selinux; do
     rpm -q "$p" >/dev/null 2>&1 && TO_REMOVE+=("$p")
 done
 if (( ${#TO_REMOVE[@]} )); then
@@ -60,6 +64,16 @@ rm -rf /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io
 
 # Remove the privileged login hook and Waydroid files layered in by Bazzite.
 bash /ctx/remove-bazzite-privileged-helpers.sh /
+
+# These Portal, installer and Cockpit files are layered in by Bazzite.
+rm -rf /usr/share/yafti
+rm -f \
+    /etc/skel/.config/autostart/bazzite-portal.desktop \
+    /usr/bin/distroshelf-helper \
+    /usr/bin/warehouse-helper \
+    /usr/bin/missioncenter-helper \
+    /usr/lib/systemd/system/cockpit.service \
+    /usr/share/containers/systemd/cockpit-container.container
 
 # Homebrew comes from the Bazzite base image, not from an RPM. Mask its units
 # and remove the payload, shell hooks, menu entries and Brewfiles. An already
@@ -84,8 +98,9 @@ rm -f \
     /usr/share/ublue-os/announcements/sunshine-brew.msg.json
 rm -rf /usr/share/ublue-os/homebrew
 
-# Safety net: stop the build if anything the update system needs has gone
-for p in bootc rpm-ostree podman flatpak gnome-shell gdm steam fapolicyd fapolicyd-selinux; do
+# Fail if removing tools also drops a component the image needs to keep.
+for p in bootc rpm-ostree podman flatpak gnome-shell gdm steam fapolicyd fapolicyd-selinux \
+    firewalld udisks2 malcontent-tools malcontent-control; do
     if ! rpm -q "$p" >/dev/null 2>&1; then
         echo "ERROR: $p is missing after package removal; check the dnf5 remove output above" >&2
         exit 1

@@ -12,10 +12,10 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | dconf database `kid` | `/etc/dconf/db/kid.d/` | Lockdown for **child accounts only** (see below) |
 | `kid-setup` | `/usr/bin/kid-setup` | Applies everything per-user on the laptop |
 | Default block list | `/usr/share/kidlock/blocked-apps.txt` | Flatseal, Warehouse, Extension Manager, DistroShelf, etc |
-| Removed packages | `build_files/build.sh` | Distrobox, Toolbox, Lutris, Bazaar, Bazzite Updater (System Updater). The build stops if bootc, rpm-ostree, Podman or Flatpak go missing, or if bazzite-updater is still installed |
+| Removed packages | `build_files/build.sh` | Removes Bazzite Portal, Tailscale, GNOME Web, unused admin tools, and other apps listed in the build script. Keeps the firewall, disk service, and update stack. |
 | System flatpaks | `system_files/usr/share/flatpak/preinstall.d/`, `kidzite-flatpak-preinstall.service` | Installs the flatpaks from the `.preinstall` files into the system installation on boot |
 | Podman admin-only | `build_files/build.sh` | `/usr/bin/podman` runs only for root and the `wheel` group |
-| Updates admin-only | `build_files/build.sh`, `system_files/usr/share/polkit-1/rules.d/00-kidlock-uupd.rules` | Bazzite Updater is removed and `/usr/bin/bazzite-rollback-helper` runs only for root and `wheel`. Polkit denies standard accounts access to manage update services and requires admin authentication for `wheel` accounts. |
+| Admin-only actions | `/usr/share/polkit-1/rules.d/00-kidlock-*.rules` | Standard accounts cannot manage Bazzite update services, run direct rpm-ostree upgrades or repository refreshes, request a firmware or boot menu restart, or change system Flatpak remotes. Admin accounts must authenticate. Ordinary reboot and Flatpak updates keep their existing policy. |
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
 | System clock admin-only | `/usr/share/polkit-1/rules.d/00-kidlock-timedate.rules` | Standard accounts cannot change the system clock, time zone, hardware clock mode, or automatic time sync |
@@ -164,7 +164,9 @@ the display but the limits still apply.
 
    To apply just the lockdown or update the app filter, run `sudo kid-setup
    kidname` without `--url`. This doesn't change the existing `kid-limits`
-   configuration. Changing the screen-time limits goes through the policy json.
+   configuration. Changing the screen-time limits goes through the policy JSON.
+   Rerun this command after upgrading an existing Kidzite system to remove the
+   old Bazzite Portal autostart entry from the child's home.
 
 3. Have the child log out and in again.
 
