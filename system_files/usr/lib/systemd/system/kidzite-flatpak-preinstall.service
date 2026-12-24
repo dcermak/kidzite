@@ -1,0 +1,18 @@
+[Unit]
+Description=Install system flatpaks listed in flatpak's preinstall.d directories
+Documentation=https://github.com/dcermak/kidzite/
+Wants=network-online.target bazzite-flatpak-manager.service
+After=network-online.target bazzite-flatpak-manager.service
+# Retry forever while the network is unavailable
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# --noninteractive keeps the journal quiet, -y answers prompts in case flatpak asks
+ExecStart=/usr/bin/flatpak preinstall --system --assumeyes --noninteractive
+TimeoutStartSec=0
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

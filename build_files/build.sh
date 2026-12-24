@@ -130,6 +130,13 @@ chmod 0600 "/usr/lib/modules/${KVER}/initramfs.img"
 chmod 0755 /usr/bin/kid-setup
 chmod 0755 /usr/libexec/kid-limits
 systemctl enable kid-limits.timer
+
+# Fail early if the base image's flatpak is too old for the preinstall service
+if ! flatpak preinstall --help >/dev/null 2>&1; then
+    echo "ERROR: flatpak does not support 'flatpak preinstall'" >&2
+    exit 1
+fi
+systemctl enable kidzite-flatpak-preinstall.service
 dconf update
 
 dnf clean all

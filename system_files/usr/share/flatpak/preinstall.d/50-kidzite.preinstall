@@ -1,0 +1,46 @@
+# Flatpaks installed system-wide on boot by kidzite-flatpak-preinstall.service
+# (see `man flatpak-preinstall`). Add one section per app, for example:
+#
+[Flatpak Preinstall org.blender.Blender]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.libreoffice.LibreOffice]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.videolan.VLC]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall com.discordapp.Discord]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall com.obsproject.Studio]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.prismlauncher.PrismLauncher]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.gimp.GIMP]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.mozilla.Thunderbird]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.inkscape.Inkscape]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.kde.krita]
+Branch=stable
+IsRuntime=false
+
+[Flatpak Preinstall org.kde.kdenlive]
+Branch=stable
+IsRuntime=false

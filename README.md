@@ -13,6 +13,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | `kid-setup` | `/usr/bin/kid-setup` | Applies everything per-user on the laptop |
 | Default block list | `/usr/share/kidlock/blocked-apps.txt` | Flatseal, Warehouse, Extension Manager, DistroShelf, etc |
 | Removed packages | `build_files/build.sh` | Distrobox, Toolbox, Lutris, Bazaar. The build stops if bootc, rpm-ostree, Podman or Flatpak go missing |
+| System flatpaks | `system_files/usr/share/flatpak/preinstall.d/`, `kidzite-flatpak-preinstall.service` | Installs the flatpaks from the `.preinstall` files into the system installation on boot |
 | Podman admin-only | `build_files/build.sh` | `/usr/bin/podman` runs only for root and the `wheel` group |
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
@@ -60,6 +61,15 @@ and end, more importantly, it merges overlapping time periods. So the kid could
 cheat by reseting the time over and over again. The image's polkit rule denies
 changes through GNOME's Date & Time settings and `timedatectl` for standard
 accounts, preventing this angle.
+
+## System flatpaks
+
+Flatpaks cannot be stored in `/var/lib/flatpak` inside the container image, so
+the image ships flatpak's `preinstall.d` list and a oneshot service
+(`kidzite-flatpak-preinstall.service`) that runs `flatpak preinstall` on
+boot. To add your own flatpaks into the image, extend
+`system_files/usr/share/flatpak/preinstall.d/50-kidzite.preinstall` (the syntax
+is pretty clear).
 
 ## Child-only lockdown (dconf `kid` database)
 - Locked: only these extensions load: Dash to Panel, Applications Menu,
