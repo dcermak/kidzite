@@ -59,6 +59,29 @@ rm -rf /usr/share/gnome-shell/extensions/bazaar-integration@kolunmi.github.io
 # waydroid is gone, no point in keeping this one around
 rm /usr/share/applications/waydroid-container-restart.desktop
 
+# Homebrew comes from the Bazzite base image, not from an RPM. Mask its units
+# and remove the payload, shell hooks, menu entries and Brewfiles. An already
+# extracted /home/linuxbrew is removed on boot by kidzite-remove-homebrew.service.
+systemctl mask \
+    brew-setup.service \
+    brew-update.service \
+    brew-update.timer \
+    brew-upgrade.service \
+    brew-upgrade.timer
+rm -f \
+    /usr/share/homebrew.tar.zst \
+    /etc/.linuxbrew \
+    /etc/profile.d/brew.sh \
+    /etc/profile.d/brew-bash-completion.sh \
+    /usr/share/fish/vendor_conf.d/ublue-brew.fish \
+    /etc/security/limits.d/30-brew-limits.conf \
+    /usr/lib/systemd/system-preset/01-homebrew.preset \
+    /usr/share/applications/bbrew.desktop \
+    /usr/bin/bbrew-helper \
+    /usr/share/ublue-os/bbrew.png \
+    /usr/share/ublue-os/announcements/sunshine-brew.msg.json
+rm -rf /usr/share/ublue-os/homebrew
+
 # Safety net: stop the build if anything the update system needs has gone
 for p in bootc rpm-ostree podman flatpak gnome-shell gdm steam fapolicyd fapolicyd-selinux; do
     if ! rpm -q "$p" >/dev/null 2>&1; then
@@ -140,6 +163,7 @@ if ! flatpak preinstall --help >/dev/null 2>&1; then
     exit 1
 fi
 systemctl enable kidzite-flatpak-preinstall.service
+systemctl enable kidzite-remove-homebrew.service
 dconf update
 
 # 5. Replace the image's host-wide Fedora policy with opt-in per-UID rules.

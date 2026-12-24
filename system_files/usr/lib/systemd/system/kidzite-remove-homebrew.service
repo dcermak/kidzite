@@ -1,0 +1,15 @@
+[Unit]
+Description=Remove Homebrew left over from Bazzite
+Documentation=https://github.com/dcermak/kidzite/
+After=local-fs.target
+ConditionPathExists=|/home/linuxbrew
+ConditionPathExists=|/etc/.linuxbrew
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rm -rf -- /home/linuxbrew
+ExecStart=/usr/bin/rm -f -- /etc/.linuxbrew
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

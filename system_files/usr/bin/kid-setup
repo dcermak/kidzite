@@ -59,17 +59,13 @@ if (( KID_UID < 1000 )); then
     echo "Refusing: '$KID' is a system account (uid $KID_UID)." >&2
     exit 1
 fi
+if (( KID_UID == 1000 )); then
+    echo "Refusing: '$KID' has UID 1000, which Kidzite reserves for the admin account." >&2
+    exit 1
+fi
 KID_GROUPS="$(id -nG "$KID")"
 if [[ " $KID_GROUPS " == *" wheel "* ]]; then
     echo "Refusing: '$KID' is an administrator (in group wheel). Make it a Standard user first." >&2
-    exit 1
-fi
-# Homebrew: Bazzite gives /home/linuxbrew to UID 1000 (normally the admin, created first) and
-# runs its brew services as UID 1000. Whoever owns it can `brew install` without sudo.
-if (( KID_UID == 1000 )) || { [[ -d /home/linuxbrew ]] && \
-        [[ -n "$(find /home/linuxbrew -maxdepth 2 -user "$KID_UID" -print -quit 2>/dev/null)" ]]; }; then
-    echo "Refusing: '$KID' has UID 1000 or owns /home/linuxbrew, so it could install software with Homebrew." >&2
-    echo "Bazzite's Homebrew belongs to UID 1000. Recreate the accounts so your admin account is created first." >&2
     exit 1
 fi
 

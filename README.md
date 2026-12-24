@@ -225,7 +225,7 @@ BIOS/UEFI admin password, booting from USB off
 - [ ] In the terminal, `sudo -v` fails (not an admin)
 - [ ] The child cannot change the date, time, time zone, or automatic time sync in Settings > System > Date & Time. Check that the controls remain available to the admin.
 - [ ] `distrobox` isn't found; `podman` gives "Permission denied"
-- [ ] `brew install hello` fails with a permissions error (Homebrew belongs to your admin account)
+- [ ] `brew` is not installed (`command -v brew` prints nothing and `/home/linuxbrew` is gone)
 - [ ] On your admin account: `podman --version` works, and `rpm-ostree status` shows this image
 - [ ] On your account after the first update: `systemctl status uupd` shows no errors about Distrobox
 - [ ] `gsettings set org.gnome.shell development-tools true` has no effect (key locked)
@@ -237,10 +237,6 @@ BIOS/UEFI admin password, booting from USB off
 
 ## Known limits
 
-- Homebrew: Bazzite gives `/home/linuxbrew` to UID 1000, normally your admin
-  account. The child can run tools you installed with brew, but can't install
-  new ones. `kid-setup` refuses to run if the child's account has UID 1000 or
-  owns the Homebrew folder (as there's nothing we can do)
 - Without [host app checks](#host-app-checks) in enforcing mode, the child
   can still run an AppImage or a standalone binary from Downloads.
 - Path entries (like `/usr/bin/lutris` in `blocked-apps.txt`) only **hide**
