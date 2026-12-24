@@ -20,6 +20,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | System clock admin-only | `/usr/share/polkit-1/rules.d/00-kidlock-timedate.rules` | Standard accounts cannot change the system clock, time zone, hardware clock mode, or automatic time sync |
 | Signature policy | `/etc/containers/policy.json`, `registries.d/kidzite.yaml`, `/etc/pki/containers/kidzite.pub` | Laptop only accepts updates signed with the repo key |
 | kid-limits | `/usr/libexec/kid-limits`, `kid-limits.service`, `kid-limits.timer` | Fetches the screen-time policy from an external source every 60 s (see [kid-limits](#kid-limits)) |
+| fapolicyd | `/etc/fapolicyd/` | Optional [host app checks](#host-app-checks) for enrolled child accounts |
 | GNOME screen-time recovery | `build_files/gnome-screen-time-recovery.patch` | Preserves recorded usage after crashes and reboots without counting downtime (see [Screen-time recovery](#screen-time-recovery)) |
 | BenBox branding | `build_files/build.sh`, `system_files/usr/share/benbox/` | OS shows up as **BenBox** everywhere; custom logo at boot and on the login screen (see below) |
 
@@ -167,8 +168,49 @@ the display but the limits still apply.
 3. Have the child log out and in again.
 
 To block more apps, put extra lines in `/etc/kidlock/blocked-apps.txt` and run
-`kid-setup` again. Every run replaces the whole filter, so this file is the
-single source of truth.
+`kid-setup` again. Each run rebuilds the malcontent filter from the built-in
+list and your additions.
+
+### Host app checks
+
+The service is off by default. From the parent account, prepare the child's
+policy and start the service for this boot:
+
+```bash
+sudo kid-setup kidname --prepare-app-checks
+sudo systemctl start fapolicyd.service
+```
+
+This leaves the screen-time URL unchanged unless you also pass `--url`.
+A fresh image starts the service in permissive mode. Check which filesystems
+the daemon watches with `sudo fapolicyd-cli --check-watch_fs`. Review decisions
+with `sudo journalctl -b -t fapolicyd`.
+
+#### Switching modes
+
+To **enforce** the policy, run as root:
+
+```bash
+sed -i -E 's/^[[:space:]]*permissive[[:space:]]*=.*/permissive = 0/' /etc/fapolicyd/fapolicyd.conf &&
+  systemctl restart fapolicyd.service
+```
+
+To return to **permissive** mode, which logs denials without blocking them, run as root:
+
+```bash
+sed -i -E 's/^[[:space:]]*permissive[[:space:]]*=.*/permissive = 1/' /etc/fapolicyd/fapolicyd.conf &&
+  systemctl restart fapolicyd.service
+```
+
+Parent and unenrolled accounts have no app restrictions from this policy.
+The default Steam directory is an exception and can also run files the child
+places there. Other Steam libraries are not supported. The policy checks host
+file access. It does not sandbox interpreters or cover code that runs inside
+the Steam or Prism runtime namespaces.
+
+Before removing a child account, remove its rule at
+`/etc/fapolicyd/rules.d/40-kidzite-<UID>.rules` so a reused numeric user ID
+cannot inherit the rule. Restart fapolicyd if it is running.
 
 ### BIOS
 
@@ -195,14 +237,12 @@ BIOS/UEFI admin password, booting from USB off
 
 ## Known limits
 
-- With the terminal allowed, "can't install software" becomes "can't install
-  software by accident". Distrobox is removed and Podman is admin-only, but the
-  child can still download a program (an AppImage, a single-file binary) into
-  their home folder and run it
 - Homebrew: Bazzite gives `/home/linuxbrew` to UID 1000, normally your admin
   account. The child can run tools you installed with brew, but can't install
   new ones. `kid-setup` refuses to run if the child's account has UID 1000 or
   owns the Homebrew folder (as there's nothing we can do)
+- Without [host app checks](#host-app-checks) in enforcing mode, the child
+  can still run an AppImage or a standalone binary from Downloads.
 - Path entries (like `/usr/bin/lutris` in `blocked-apps.txt`) only **hide**
   programs in GNOME Shell, you can still run them from the terminal so better
   uninstall them. Flatpak fortunately complies

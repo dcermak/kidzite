@@ -3,12 +3,13 @@
 #
 #   sudo kid-setup USERNAME                  app filter + desktop lockdown
 #   sudo kid-setup USERNAME --url HTTPS_URL  also configure the kid-limits service
+#   Add --prepare-app-checks to prepare host app checks without starting them.
 #
 # Safe to run again (for example after editing /etc/kidlock/blocked-apps.txt).
 set -euo pipefail
 
 usage() {
-    echo "usage: sudo kid-setup USERNAME [--url HTTPS_URL]" >&2
+    echo "usage: sudo kid-setup USERNAME [--url HTTPS_URL] [--prepare-app-checks]" >&2
     exit 1
 }
 
@@ -23,15 +24,25 @@ KID="${1:-}"
 shift
 
 URL=""
-if (( $# != 0 )); then
-    [[ $# -eq 2 && "$1" == --url ]] || usage
-    URL="$2"
-    # Require a host and reject whitespace/control characters before writing key=value lines.
-    if [[ ! "$URL" =~ ^https://[^/?#[:space:][:cntrl:]]+ || "$URL" =~ [[:space:][:cntrl:]] ]]; then
-        echo "--url requires an HTTPS settings URL with a host and no whitespace." >&2
-        exit 1
-    fi
-fi
+PREPARE_APP_CHECKS=0
+while (( $# )); do
+    case "$1" in
+        --url)
+            [[ -z "$URL" && $# -ge 2 ]] || usage
+            URL="$2"
+            # Require a host and reject whitespace/control characters before writing key=value lines.
+            if [[ ! "$URL" =~ ^https://[^/?#[:space:][:cntrl:]]+ || "$URL" =~ [[:space:][:cntrl:]] ]]; then
+                echo "--url requires an HTTPS settings URL with a host and no whitespace." >&2
+                exit 1
+            fi
+            shift 2 ;;
+        --prepare-app-checks)
+            (( PREPARE_APP_CHECKS == 0 )) || usage
+            PREPARE_APP_CHECKS=1
+            shift ;;
+        *) usage ;;
+    esac
+done
 
 # --- Safety checks -----------------------------------------------------------
 # id also accepts a numeric UID. Require the exact account name for KID=.
@@ -127,6 +138,41 @@ if [[ -n "$URL" ]]; then
     echo "Screen-time settings URL saved to /etc/kid-limits.conf."
     STEP="queue kid-limits sync"
     systemctl start --no-block kid-limits.service
+fi
+
+# --- 5. Prepare optional host app checks --------------------------------------
+if (( PREPARE_APP_CHECKS )); then
+    STEP="fapolicyd policy"
+    (
+        entry=$(getent passwd "$KID")
+        IFS=: read -r _ _ _ _ _ home _ <<< "$entry"
+        home=$(realpath -e -- "$home")
+        if [[ ! "$home" =~ ^(/[a-zA-Z0-9._-]+)+$ ||
+              "$home" != "$(realpath -e /home)/$KID" ||
+              ! -d "$home" || "$(stat -c %u -- "$home")" != "$KID_UID" ]]; then
+            echo "App checks require the child's own home directory under /home." >&2
+            exit 1
+        fi
+        steam="$home/.local/share/Steam"
+        for path in "$home/.local" "$home/.local/share" "$steam"; do
+            if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
+                echo "App checks require the default Steam directory without symlinks: $path" >&2
+                exit 1
+            fi
+        done
+
+        rules=/etc/fapolicyd/rules.d
+        tmp=$(mktemp "$rules/.kidzite.XXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        sed -e "s|@UID@|$KID_UID|g" -e "s|@STEAM@|$steam|g" \
+            /usr/share/kidlock/fapolicyd.rules.in > "$tmp"
+        fapolicyd-cli --check-rules "$tmp"
+        chgrp fapolicyd "$tmp"
+        chmod 0640 "$tmp"
+        restorecon -F "$tmp"
+        mv -fT -- "$tmp" "$rules/40-kidzite-$KID_UID.rules"
+    )
+    echo "App checks prepared for '$KID'. fapolicyd was not started or restarted."
 fi
 
 trap - ERR
