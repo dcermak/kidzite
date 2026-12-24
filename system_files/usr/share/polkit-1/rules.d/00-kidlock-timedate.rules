@@ -1,0 +1,13 @@
+// Malcontent uses the system clock and time zone for daily limits.
+polkit.addRule(function(action, subject) {
+    switch (action.id) {
+    case "org.freedesktop.timedate1.set-time":
+    case "org.freedesktop.timedate1.set-timezone":
+    case "org.freedesktop.timedate1.set-local-rtc":
+    case "org.freedesktop.timedate1.set-ntp":
+        if (subject.user !== "root" && !subject.isInGroup("wheel"))
+            return polkit.Result.NO;
+        break;
+    }
+    // Leave the normal authorization policy in place for everything else.
+});

@@ -40,8 +40,8 @@ jobs:
       - name: Ensure gettext is installed
         run: command -v msgfmt >/dev/null || (sudo apt-get update && sudo apt-get install -y gettext)
 
-      - name: Test extension and translations
-        run: just test-extension
+      - name: Test extension, translations, and clock policy
+        run: just test-extension test-clock-policy
 
   test_kid_limits:
     name: Test kid-limits

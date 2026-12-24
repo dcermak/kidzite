@@ -16,6 +16,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | Podman admin-only | `build_files/build.sh` | `/usr/bin/podman` runs only for root and the `wheel` group |
 | No text consoles | `/usr/lib/systemd/logind.conf.d/50-kidlock-no-vt.conf` | No VT login prompt, would bypass macontent |
 | SSH admin-only | `/etc/ssh/sshd_config.d/50-kidlock.conf` + `kid-setup` | `AllowGroups wheel` denies every standard account, `kid-setup` adds a per-kid `DenyUsers` entry |
+| System clock admin-only | `/usr/share/polkit-1/rules.d/00-kidlock-timedate.rules` | Standard accounts cannot change the system clock, time zone, hardware clock mode, or automatic time sync |
 | Signature policy | `/etc/containers/policy.json`, `registries.d/kidzite.yaml`, `/etc/pki/containers/kidzite.pub` | Laptop only accepts updates signed with the repo key |
 | kid-limits | `/usr/libexec/kid-limits`, `kid-limits.service`, `kid-limits.timer` | Fetches the screen-time policy from an external source every 60 s (see [kid-limits](#kid-limits)) |
 | GNOME screen-time recovery | `build_files/gnome-screen-time-recovery.patch` | Preserves recorded usage after crashes and reboots without counting downtime (see [Screen-time recovery](#screen-time-recovery)) |
@@ -51,6 +52,14 @@ container build context via `.containerignore`). To swap the logo:
    - `system_files/usr/share/plymouth/themes/benbox/watermark.png` (128×128 transparent, for Plymouth)
    - `system_files/usr/share/icons/hicolor/512x512/apps/distributor-logo-benbox.png` (512×512 on a `#17172e` rounded dark plate so the white wordmark stays visible in light mode)
 3. Commit the updated files, push, and rebuild/update.
+
+## System clock protection
+
+Malcontent uses the system clock and time zone to decide when daily limits start
+and end, more importantly, it merges overlapping time periods. So the kid could
+cheat by reseting the time over and over again. The image's polkit rule denies
+changes through GNOME's Date & Time settings and `timedatectl` for standard
+accounts, preventing this angle.
 
 ## Child-only lockdown (dconf `kid` database)
 - Locked: only these extensions load: Dash to Panel, Applications Menu,
@@ -162,6 +171,7 @@ BIOS/UEFI admin password, booting from USB off
 - [ ] In the terminal, `flatpak install --user flathub <any app>` is refused
 - [ ] Bazaar refuses to install anything
 - [ ] In the terminal, `sudo -v` fails (not an admin)
+- [ ] The child cannot change the date, time, time zone, or automatic time sync in Settings > System > Date & Time. Check that the controls remain available to the admin.
 - [ ] `distrobox` isn't found; `podman` gives "Permission denied"
 - [ ] `brew install hello` fails with a permissions error (Homebrew belongs to your admin account)
 - [ ] On your admin account: `podman --version` works, and `rpm-ostree status` shows this image
