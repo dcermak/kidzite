@@ -44,3 +44,7 @@ IsRuntime=false
 [Flatpak Preinstall org.kde.kdenlive]
 Branch=stable
 IsRuntime=false
+
+[Flatpak Preinstall io.github.tobagin.karere]
+Branch=stable
+IsRuntime=false
