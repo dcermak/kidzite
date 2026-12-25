@@ -42,7 +42,7 @@ dnf5 install -y \
     fapolicyd \
     fapolicyd-selinux
 
-bash /ctx/install-gnome-screen-time-recovery.sh /ctx
+bash /ctx/install-gnome-screen-time-patches.sh /ctx
 
 # Remove unused installers, extra browsers, remote access and admin tools.
 TO_REMOVE=()

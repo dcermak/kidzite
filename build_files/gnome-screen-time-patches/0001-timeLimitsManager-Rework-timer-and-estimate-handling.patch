@@ -1,0 +1,2232 @@
+From c9f002ef1d38e7a0f1d68b10dc370190179f9d71 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Dan=20=C4=8Cerm=C3=A1k?= <dan.cermak@posteo.net>
+Date: Wed, 23 Dec 2026 22:19:56 +0000
+Subject: [PATCH 1/3] timeLimitsManager: Rework timer and estimate handling
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The estimate from the parental controls timer daemon is only valid as long as the user’s state, the clock and the limits stay the same. It was cached beyond that, so for example resuming from suspend could lock the screen even though there was time left.
+
+Introduce the concept of a period, during which all of these are constant. Everything which depends on them, including the estimate, is stored in the period, and any change starts a new one. That way outdated information can’t be used by accident.
+
+Also stop deriving the usage which is recorded to the daemon from the wellbeing history. The history is adjusted when the clock changes, but what the daemon has recorded can’t be, so usage could be counted twice. Instead, keep the usage of each period until the daemon has acknowledged it, and never modify it. Since the daemon merges adjacent and overlapping records, a period can be recorded in several parts, and it’s always safe to retry. Usage is measured using the monotonic clock, so it can’t include clock changes or time spent asleep.
+
+Always record the usage so far before asking the daemon for an estimate, one operation at a time, and retry if either fails. If only recording fails, the daemon’s answer can still be used to enforce the limit, but not to extend it. The same applies if the daemon takes a while to reply and there has been more usage in the meantime. While waiting for it, the limit is still enforced based on the current estimate.
+
+If the clock was moved backwards, part of the usage can be in the future, which the daemon rejects. Keep that part, and record it once the clock has caught up.
+
+Usage is also stored in a file of its own before it’s sent to the daemon, and removed once the daemon has acknowledged it. Anything left is recorded by the next instance of the shell. The daemon is started on demand and exits when idle, so it’s likely not available any more when the system is being shut down.
+
+As the usage is safe at that point, don’t wait for the daemon for more than two seconds when shutting down or suspending. systemd and logind only wait for five seconds.
+
+As a consequence, the history file is no longer used to record usage from earlier sessions to the daemon. Older usage which is only in the history is not imported, as its times might have been adjusted.
+---
+ js/misc/timeLimitsManager.js    |  649 +++++++++++-----
+ tests/unit/timeLimitsManager.js | 1226 ++++++++++++++++++++++++++++++-
+ 2 files changed, 1676 insertions(+), 199 deletions(-)
+
+diff --git a/js/misc/timeLimitsManager.js b/js/misc/timeLimitsManager.js
+index 61d4e459f..07cb61c7e 100644
+--- a/js/misc/timeLimitsManager.js
++++ b/js/misc/timeLimitsManager.js
+@@ -43,6 +43,9 @@ const TimerChildProxy = Gio.DBusProxy.makeProxyWrapper(TimerChildIface);
+ export const HISTORY_THRESHOLD_SECONDS = 14 * 7 * 24 * 60 * 60;  // maximum time history entries are kept
+ const LIMIT_UPCOMING_NOTIFICATION_TIME_SECONDS = 10 * 60;  // notify the user 10min before their limit is reached
+ const PARENTAL_CONTROLS_LIMIT_UPCOMING_NOTIFICATION_TIME_SECONDS = 60; // notify the child 60s before their limit is reached
++const UNRECORDED_USAGE_THRESHOLD_SECONDS = 4 * 7 * 24 * 60 * 60; // maximum time usage is kept if it can’t be recorded to the parental controls daemon, which doesn’t keep it for longer either
++const SYNC_WAIT_TIME_SECONDS = 2; // maximum time to delay shutdown, suspend or reaching the limit for the parental controls daemon; the system only waits for 5s
++const SYNC_RETRY_TIME_SECONDS = 30; // time before retrying after failing to talk to the parental controls daemon
+ const GRAYSCALE_FADE_TIME_SECONDS = 3;
+ const GRAYSCALE_SATURATION = 1.0;  // saturation ([0.0, 1.0]) when grayscale mode is activated, 1.0 means full desaturation
+ 
+@@ -93,8 +96,16 @@ function userStateToString(userState) {
+  * signals when the user has reached their daily time limit for actively using
+  * the device, if limits are enabled.
+  *
+- * For parental controls session time limit, the manager tracks the active/inactive
+- * time via malcontent-timerd.
++ * For parental controls session time limit, the manager tracks the
++ * active/inactive time via malcontent-timerd. The daemon decides whether the
++ * limit has been reached, based on the usage which the manager records to it.
++ * It also estimates when the limit will be reached, which is used to decide when
++ * to ask it again.
++ *
++ * Usage is tracked for the daemon separately from the wellbeing history,
++ * because the two treat clock changes differently: the history is adjusted to
++ * the new clock, but what the daemon has recorded can’t be. See `_beginPeriod()`
++ * and `_syncWithTimer()`.
+  *
+  * For wellbeing daily time limit, the way in which the manager tracks the
+  * active/inactive time is based off the total time the user account has spent
+@@ -142,12 +153,14 @@ export const TimeLimitsManager = GObject.registerClass({
+         'daily-limit-reached': {},
+     },
+ }, class TimeLimitsManager extends GObject.Object {
+-    constructor(historyFile, clock, loginManagerFactory, loginUserFactory, settingsFactory, parentalControlsManagerFactory, timerChildProxyFactory) {
++    constructor(historyFile, clock, loginManagerFactory, loginUserFactory, settingsFactory, parentalControlsManagerFactory, timerChildProxyFactory, unrecordedUsageFile) {
+         super();
+ 
+         // Allow these few bits of global state to be overridden for unit testing
+         const defaultHistoryFilePath = `${global.userdatadir}/session-active-history.json`;
+         this._historyFile = historyFile ?? Gio.File.new_for_path(defaultHistoryFilePath);
++        const defaultUnrecordedUsageFilePath = `${global.userdatadir}/session-unrecorded-usage.json`;
++        this._unrecordedUsageFile = unrecordedUsageFile ?? Gio.File.new_for_path(defaultUnrecordedUsageFilePath);
+ 
+         this._clock = clock ?? {
+             sourceRemove: GLib.source_remove,
+@@ -181,13 +194,30 @@ export const TimeLimitsManager = GObject.registerClass({
+ 
+         this._parentalControlsManager.connectObject(
+             'session-limits-changed', () => {
+-                this._onSessionLimitsChanged().catch(logError);
++                this._onSessionLimitsChanged();
+                 this.notify('daily-limit-time');
+                 this.notify('daily-limit-enabled');
+                 this.notify('should-lock-session');
+             }, this);
+ 
+-        this._estimatedTimes = [];
++        // State for the parental controls session limits. See `_beginPeriod()`.
++        this._period = null;
++        // Usage from previous periods which still has to be recorded to the
++        // timer daemon, as an array of `{startSecs, endSecs}`. These are facts
++        // about the past, so they never change, even if the clock does. This is
++        // also stored in a file until the daemon has acknowledged it, in case
++        // the shell exits before that. That’s likely when shutting down the
++        // system, as the daemon might not be available any more.
++        this._unrecordedUsage = [];
++        this._storedUnrecordedUsage = '[]';
++        this._loadUnrecordedUsage();
++        this._recordingUsage = false;
++        // Whether the timer daemon’s latest verdict was that the limit has been
++        // reached. This applies until the daemon says otherwise.
++        this._sessionLimitReached = false;
++        this._syncPromise = Promise.resolve();
++        this._syncQueued = false;
++        this._syncRunning = false;
+         this._timerChildProxyFactory = timerChildProxyFactory ?? {
+             new: () => {
+                 return new TimerChildProxy(Gio.DBus.system,
+@@ -206,7 +236,15 @@ export const TimeLimitsManager = GObject.registerClass({
+         this._timerChildProxy = this._timerChildProxyFactory.new();
+ 
+         this._timerChildProxy.connectSignal('EstimatedTimesChanged',
+-            () => this._updateEstimatedTimes().catch(logError));
++            () => {
++                // This is emitted for changes to any user, and as a result of
++                // recording usage. In the latter case it’s always emitted before
++                // the reply. As the daemon is asked for a new estimate after
++                // that anyway, there’s nothing to do. Syncing again would record
++                // more usage if that took a while, and cause an endless loop.
++                if (this._period?.limited && !this._recordingUsage)
++                    this._syncWithTimer();
++            });
+ 
+         this._settingsFactory = settingsFactory ?? {
+             new: Gio.Settings.new,
+@@ -226,87 +264,334 @@ export const TimeLimitsManager = GObject.registerClass({
+         this._inhibitor = null;
+         this._loginUser = null;
+         this._lastStateChangeTimeSecs = 0;
+-        this._timerId = 0;
++        this._wakeupId = 0;
+         this._timeChangeId = 0;
+         this._clockOffsetSecs = 0;
+         this._ignoreClockOffsetChanges = false;
+-        this._latestUsageEndSecs = 0;
+ 
+         // Start tracking timings
+         this._updateStateMachine();
+     }
+ 
+-    async _recordUsage(records) {
+-        // Build the array of records expected by the D-Bus API
+-        const augmentedRecords = [];
+-        let latestUsageEndSecs = 0;
++    /**
++     * Begin a new period, ending the current one.
++     *
++     * A period is a stretch of time during which nothing happens which would
++     * affect the parental controls session limits, other than time passing: the
++     * user’s state, the clock and the limits all stay the same, and the system
++     * isn’t suspended. If any of these change, a new period has to be started.
++     *
++     * Everything which is only valid under these conditions is stored in the
++     * period, so it can’t outlive them:
++     *  - `active`: whether the user is active, i.e. whether this is usage
++     *  - `limited`: whether parental controls session limits are enabled
++     *  - `startSecs`, `startMonotonicSecs`: start of the usage which hasn’t been
++     *       added to `_unrecordedUsage` yet, see `_collectUsage()`
++     *  - `estimate`: the timer daemon’s estimate of when the limit will be
++     *       reached if the period continues, or null if there is none (yet)
++     *  - `retrySecs`: when to talk to the daemon again because it doesn’t know
++     *       about all the usage or didn’t answer, or null if that’s not needed
++     *
++     * @param {UserState} userState State of the user during the new period.
++     */
++    _beginPeriod(userState) {
++        this._endPeriod();
+ 
+-        for (let i = 0; i < records.length; i++) {
+-            console.debug('Recording usage to the parental controls daemon: ' +
+-                `${this._unixToString(records[i].startSecs)} ${this._unixToString(records[i].endSecs)}`);
++        this._period = {
++            active: userState === UserState.ACTIVE,
++            limited: this._parentalControlsManager.sessionLimitsEnabled(),
++            startSecs: this.getCurrentTime(),
++            startMonotonicSecs: this._clock.getMonotonicTimeSecs(),
++            estimate: null,
++            retrySecs: null,
++        };
+ 
+-            augmentedRecords.push([
+-                records[i].startSecs,
+-                records[i].endSecs,
+-                'login-session',
+-                '',
+-            ]);
++        if (this._period.limited)
++            this._syncWithTimer();
++        else
++            this._sessionLimitReached = false;
++    }
+ 
+-            // Update the limit of which records to re-send in future. We expect
+-            // all the records to be in order, but it seems more robust to
+-            // assume they might not be, just in case. Records might end up
+-            // being out of order wrt this._latestUsageEndSecs when initially
+-            // loading the session history at startup.
+-            if (records[i].endSecs > latestUsageEndSecs)
+-                latestUsageEndSecs = records[i].endSecs;
++    _endPeriod() {
++        const period = this._period;
++        if (period === null)
++            return;
++
++        // Do this even if there are no limits (yet). If they get enabled later,
++        // what the user has done until then counts too.
++        this._collectUsage();
++        this._period = null;
++
++        const thresholdSecs = this.getCurrentTime() - UNRECORDED_USAGE_THRESHOLD_SECONDS;
++        this._unrecordedUsage = this._unrecordedUsage.filter(
++            ({endSecs}) => endSecs >= thresholdSecs);
++
++        if (period.limited) {
++            this._storeUnrecordedUsage();
++            this._syncWithTimer();
++        }
++    }
++
++    /**
++     * Move the usage of the current period, up until now, to
++     * `_unrecordedUsage`. The next call continues from there.
++     *
++     * Its duration is measured using the monotonic clock, so that it can only
++     * ever contain time which has really passed while the system was awake. If
++     * the real time clock has changed since the start of the period, the end is
++     * what the time would be if it had not.
++     */
++    _collectUsage() {
++        const period = this._period;
++        if (!period?.active)
++            return;
++
++        const nowMonotonicSecs = this._clock.getMonotonicTimeSecs();
++        const durationSecs = nowMonotonicSecs - period.startMonotonicSecs;
++        if (durationSecs <= 0)
++            return;
++
++        const {startSecs} = period;
++        const endSecs = startSecs + durationSecs;
++
++        // Merge adjacent usage, so that this doesn’t grow with every attempt if
++        // the daemon is failing. Always add a new object, as the old one might
++        // be being recorded at the moment.
++        const last = this._unrecordedUsage.at(-1);
++        if (last?.endSecs === startSecs)
++            this._unrecordedUsage.splice(-1, 1, {...last, endSecs});
++        else
++            this._unrecordedUsage.push({startSecs, endSecs});
++
++        period.startSecs = endSecs;
++        period.startMonotonicSecs = nowMonotonicSecs;
++    }
++
++    /**
++     * Record all the usage so far to the parental controls timer daemon, and
++     * then ask it whether the session limit has been reached.
++     *
++     * This always does both, because the daemon’s answer is only correct if it
++     * knows about all of the usage. It’s harmless to call this at any time, as
++     * often as needed.
++     *
++     * Only one of these runs at a time, as the daemon rejects simultaneous
++     * operations for the same user. If another one is waiting to start already,
++     * that’s used instead of adding one.
++     *
++     * @returns {Promise<void>} Resolved once finished. It’s never rejected.
++     */
++    _syncWithTimer() {
++        if (!this._syncQueued) {
++            this._syncQueued = true;
++            this._syncPromise = this._syncPromise.then(() => {
++                this._syncQueued = false;
++                this._syncRunning = true;
++                return this._doSyncWithTimer();
++            }).catch(logError).finally(() => {
++                this._syncRunning = false;
++            });
+         }
+ 
++        return this._syncPromise;
++    }
++
++    /**
++     * Wait until the parental controls timer daemon knows about all the usage.
++     *
++     * This gives up after a short time, so that the daemon can’t block shutdown
++     * or suspend. The usage has been stored by then, so it’s not lost.
++     */
++    async _waitForSync() {
++        let timeoutId = 0;
++        const timeout = new Promise(resolve => {
++            timeoutId = this._clock.timeoutAddSeconds(GLib.PRIORITY_DEFAULT, SYNC_WAIT_TIME_SECONDS, () => {
++                timeoutId = 0;
++                resolve();
++                return GLib.SOURCE_REMOVE;
++            });
++        });
++
++        await Promise.race([this._syncPromise, timeout]);
++
++        if (timeoutId !== 0)
++            this._clock.sourceRemove(timeoutId);
++    }
++
++    async _doSyncWithTimer() {
++        const period = this._period;
++        if (period?.limited)
++            this._collectUsage();
++
++        // More might be collected while waiting for the daemon
++        const recordedUntilSecs = period?.startSecs;
++        const recorded = await this._recordUsage();
++
++        // If the period has ended while waiting, another sync has been queued.
++        if (period !== this._period || !period?.limited)
++            return;
++
++        let answer = null;
++        let complete = false;
+         try {
+-            await this._timerChildProxy.RecordUsageAsync(augmentedRecords);
+-            this._latestUsageEndSecs = latestUsageEndSecs;
++            const [replySecs, timesSecs] = await this._timerChildProxy.GetEstimatedTimesAsync('login-session');
++            // There’s no entry if no limit applies
++            answer = timesSecs[''] ?? [false];
++            // If this took a while, the user has been active in the meantime
++            complete = recorded && (!period.active || replySecs <= recordedUntilSecs);
+         } catch (e) {
+-            if (e.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN)) {
+-                // Limits should only be enabled when the daemon is available.
+-                if (this._parentalControlsManager.sessionLimitsEnabled())
+-                    throw e;
+-                else
+-                    console.debug('Parental controls timer daemon not available');
+-            } else {
+-                console.warn(`Failed to record usage: ${e.message}`);
++            console.warn(`Failed to update estimated times: ${e.message}`);
++        }
++
++        if (period !== this._period)
++            return;
++
++        if (answer !== null) {
++            const [limitReached, , sessionEndSecs = null, nextSessionStartSecs = null] = answer;
++
++            console.debug('TimeLimitsManager: Parental controls session limits: ' +
++                `reached: ${limitReached}, current session end: ` +
++                `${sessionEndSecs !== null ? this._unixToString(sessionEndSecs) : 'never'}`);
++
++            // If the daemon doesn’t know about all the usage, then there might
++            // be less time left than it thinks, but never more. So if it says
++            // that the limit has been reached, it’s right, but otherwise it
++            // can’t be used to give the user more time.
++            if (complete || limitReached)
++                this._sessionLimitReached = limitReached;
++            if (complete || limitReached || period.estimate === null) {
++                period.estimate = sessionEndSecs !== null
++                    ? {sessionEndSecs, nextSessionStartSecs} : null;
+             }
+         }
+-    }
+ 
+-    async _onSessionLimitsChanged() {
+-        // New session limits may mean that the state machine will need to start/stop.
+-        this._updateStateMachine();
+-
+-        // Checkpoint current active usage to the parental controls timer daemon,
+-        // so that it can make a correct estimate of the remaining screen time.
+-        // Wellbeing monitoring uses the stored edge events (state transitions),
+-        // whereas the parental controls timer daemon stores time periods only after
+-        // one is finished, which is why it cannot know the start of the usage period,
+-        // without recording it first. Recording will trigger EstimatedTimesChanged
+-        // signal, which handler updates the estimated times and state.
+-        if (this._stateTransitions.length > 0 &&
+-            this._stateTransitions.at(-1).newState === UserState.ACTIVE) {
+-            const startSecs = this._stateTransitions.at(-1).wallTimeSecs;
+-            const endSecs = this.getCurrentTime();
+-            await this._recordUsage([{startSecs, endSecs}]);
++        period.retrySecs = null;
++        // Also retry if the answer couldn’t be used
++        if (!recorded || answer?.[0] !== this._sessionLimitReached) {
++            period.retrySecs = this.getCurrentTime() + SYNC_RETRY_TIME_SECONDS;
++        } else if (!period.active && this._unrecordedUsage.length > 0) {
++            // What’s left is in the future, so wait for the clock to catch up.
++            // If the user is active, it’s recorded together with their usage.
++            period.retrySecs = Math.min(...this._unrecordedUsage.map(({endSecs}) => endSecs));
+         }
+-    }
+-
+-    async _updateEstimatedTimes() {
+-        const [, timesSecs] = await this._timerChildProxy.GetEstimatedTimesAsync('login-session');
+-        if (timesSecs[''])
+-            this._estimatedTimes = timesSecs[''];
+-        else
+-            this._estimatedTimes = [];
+ 
+         this._updateState();
+         this.notify('daily-limit-time');
+     }
+ 
++    /**
++     * Record all the usage in `_unrecordedUsage` to the parental controls timer
++     * daemon.
++     *
++     * The daemon merges adjacent and overlapping usage. So it’s fine to record
++     * a period in several parts, or to record something again if it’s unknown
++     * whether that worked the last time.
++     *
++     * @returns {Promise<boolean>} Whether the daemon knows about all the usage.
++     */
++    async _recordUsage() {
++        // Do this first, in case the shell is interrupted while waiting
++        this._storeUnrecordedUsage();
++
++        // The daemon rejects everything if any of it is in the future. That’s
++        // possible if the clock was moved backwards. Keep that part until the
++        // clock has caught up, as the daemon wouldn’t count it before then anyway.
++        const nowSecs = this.getCurrentTime();
++        const pastUsage = this._unrecordedUsage.filter(({startSecs}) => startSecs < nowSecs);
++        if (pastUsage.length === 0)
++            return true;
++
++        const records = pastUsage.map(({startSecs, endSecs}) =>
++            [startSecs, Math.min(endSecs, nowSecs), 'login-session', '']);
++
++        for (const [startSecs, endSecs] of records) {
++            console.debug('Recording usage to the parental controls daemon: ' +
++                `${this._unixToString(startSecs)} ${this._unixToString(endSecs)}`);
++        }
++
++        try {
++            this._recordingUsage = true;
++            await this._timerChildProxy.RecordUsageAsync(records);
++        } catch (e) {
++            console.warn(`Failed to record usage: ${e.message}`);
++            return false;
++        } finally {
++            this._recordingUsage = false;
++        }
++
++        // More might have been added while waiting, so only remove what has been
++        // recorded.
++        this._unrecordedUsage = this._unrecordedUsage.flatMap(usage => {
++            if (!pastUsage.includes(usage))
++                return [usage];
++            return usage.endSecs > nowSecs ? [{...usage, startSecs: nowSecs}] : [];
++        });
++        this._storeUnrecordedUsage();
++
++        return true;
++    }
++
++    /**
++     * Load the usage which a previous instance of the shell couldn’t record to
++     * the parental controls timer daemon.
++     *
++     * The format is an array of objects containing `startSecs` and `endSecs`,
++     * which are numbers of seconds since the UNIX epoch. As opposed to the
++     * history file, these are never adjusted if the clock changes. So if some of
++     * it was recorded already, the daemon can merge it.
++     */
++    _loadUnrecordedUsage() {
++        const file = this._unrecordedUsageFile;
++
++        try {
++            const [, encodedContents] = file.load_contents(null);
++            const contents = new TextDecoder().decode(encodedContents);
++            // Even if it’s invalid, it’ll have to be replaced later
++            this._storedUnrecordedUsage = contents;
++
++            const usage = JSON.parse(contents);
++            if (!Array.isArray(usage) ||
++                !usage.every(entry => Number.isSafeInteger(entry?.startSecs) &&
++                    Number.isSafeInteger(entry?.endSecs) &&
++                    entry.startSecs >= 0 && entry.startSecs < entry.endSecs))
++                throw new Error(`Malformed contents of ${file.get_path()}`);
++
++            this._unrecordedUsage = usage;
++        } catch (e) {
++            if (!(e instanceof GLib.Error) ||
++                !e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
++                console.warn(`Failed to load unrecorded usage: ${e.message}`);
++        }
++    }
++
++    _storeUnrecordedUsage() {
++        const file = this._unrecordedUsageFile;
++        const contents = JSON.stringify(this._unrecordedUsage);
++
++        if (contents === this._storedUnrecordedUsage)
++            return;
++
++        try {
++            if (this._unrecordedUsage.length > 0) {
++                file.replace_contents(contents, null, false,
++                    Gio.FileCreateFlags.PRIVATE, null);
++            } else if (file.query_exists(null)) {
++                file.delete(null);
++            }
++            this._storedUnrecordedUsage = contents;
++        } catch (e) {
++            console.warn(`Failed to store unrecorded usage: ${e.message}`);
++        }
++    }
++
++    _onSessionLimitsChanged() {
++        if (this._state !== TimeLimitsState.DISABLED)
++            this._beginPeriod(this._userState);
++
++        // New session limits may mean that the state machine will need to start/stop.
++        this._updateStateMachine();
++    }
++
+     _storingTransitionsEnabled() {
+         return this._parentalControlsManager.sessionLimitsEnabled() ||
+             this._screenTimeLimitSettings.get_boolean('history-enabled');
+@@ -334,12 +619,13 @@ export const TimeLimitsManager = GObject.registerClass({
+     }
+ 
+     async _startStateMachine() {
+-        // Start off active because gnome-shell is started inside the user’s
+-        // session, so by the time we get to this code, the user should be active.
+-        this._userState = UserState.ACTIVE;
++        // The user’s state is not known until logind has replied, which might
++        // take a while. Don’t count any usage until then.
++        this._userState = UserState.INACTIVE;
+         this._stateTransitions = [];
+         this._state = TimeLimitsState.ACTIVE;
+         this._cancellable = new Gio.Cancellable();
++        this._beginPeriod(this._userState);
+ 
+         this.freeze_notify();
+ 
+@@ -352,13 +638,6 @@ export const TimeLimitsManager = GObject.registerClass({
+             console.warn(`Failed to load screen time limits data: ${e.message}`);
+         }
+ 
+-        // Add a fake transition to show the startup.
+-        if (this._stateTransitions.length === 0 ||
+-            this._userState !== UserState.ACTIVE) {
+-            const nowSecs = this.getCurrentTime();
+-            this._addTransition(UserState.INACTIVE, UserState.ACTIVE, nowSecs);
+-        }
+-
+         // Start listening for clock change notifications.
+         this._clockOffsetSecs = this._getClockOffset();
+         try {
+@@ -377,6 +656,7 @@ export const TimeLimitsManager = GObject.registerClass({
+ 
+                 this._adjustAllTimes(newClockOffsetSecs - oldClockOffsetSecs);
+                 this._clockOffsetSecs = newClockOffsetSecs;
++                this._beginPeriod(this._userState);
+ 
+                 this._storeTransitions().catch(
+                     e => console.warn(`Failed to store screen time limits data: ${e.message}`));
+@@ -408,10 +688,15 @@ export const TimeLimitsManager = GObject.registerClass({
+         this._loginUser = await this._loginUserFactory.newAsync();
+         this._loginUser.connectObject(
+             'g-properties-changed',
+-            () => this._updateUserState(true).catch(
++            () => this._updateUserState().catch(
+                 e => console.warn(`Failed to update user state: ${e.message}`)),
+             this);
+-        await this._updateUserState(false);
++        // Add a transition to show the startup, unless the user is inactive.
++        const userState = this._calculateUserStateFromLogind();
++        this._beginPeriod(userState);
++        if (userState !== this._userState)
++            this._addTransition(this._userState, userState, this.getCurrentTime());
++
+         this._updateState();
+ 
+         this.thaw_notify();
+@@ -423,9 +708,8 @@ export const TimeLimitsManager = GObject.registerClass({
+         this._timeChangeId = 0;
+         this._clockOffsetSecs = 0;
+ 
+-        if (this._timerId !== 0)
+-            this._clock.sourceRemove(this._timerId);
+-        this._timerId = 0;
++        this._cancelWakeup();
++        this._endPeriod();
+ 
+         this._loginUser?.disconnectObject(this);
+         this._loginUser = null;
+@@ -462,6 +746,8 @@ export const TimeLimitsManager = GObject.registerClass({
+         // Make sure no async operations are still pending.
+         this._cancellable?.cancel();
+         this._cancellable = null;
++
++        await this._waitForSync();
+     }
+ 
+     async _ensureInhibitor() {
+@@ -490,10 +776,15 @@ export const TimeLimitsManager = GObject.registerClass({
+             this._ensureInhibitor();
+             this._clockOffsetSecs = this._getClockOffset();
+             this._ignoreClockOffsetChanges = false;
++
++            // Timeouts don’t advance during sleep, so reschedule them even if
++            // the user’s state hasn’t changed.
++            this._beginPeriod(this._userState);
++            this._updateState();
+         }
+ 
+         try {
+-            await this._updateUserState(true);
++            await this._updateUserState();
+         } catch (e) {
+             console.warn(`Failed to update user state: ${e.message}`);
+         }
+@@ -568,22 +859,25 @@ export const TimeLimitsManager = GObject.registerClass({
+         return isActive ? UserState.ACTIVE : UserState.INACTIVE;
+     }
+ 
+-    async _updateUserState(storeUpdates) {
++    async _updateUserState() {
+         const oldState = this._userState;
+         const newState = this._calculateUserStateFromLogind();
+ 
+         if (oldState === newState)
+             return;
+ 
++        this._beginPeriod(newState);
++
+         const nowSecs = this.getCurrentTime();
+         this._addTransition(oldState, newState, nowSecs);
+-        if (storeUpdates) {
+-            try {
+-                await this._storeTransitions();
+-            } catch (e) {
+-                console.warn(`Failed to store screen time limits data: ${e.message}`);
+-            }
+-        }
++
++        // Wait for both, as the usage has to be recorded and the transitions
++        // have to be stored before the system is allowed to sleep.
++        await Promise.all([
++            this._waitForSync(),
++            this._storeTransitions().catch(
++                e => console.warn(`Failed to store screen time limits data: ${e.message}`)),
++        ]);
+     }
+ 
+     _addTransition(oldState, newState, wallTimeSecs,
+@@ -628,13 +922,6 @@ export const TimeLimitsManager = GObject.registerClass({
+      * if the system real time clock changes (relative to the monotonic clock).
+      */
+     async _loadTransitions() {
+-        // When parental controls session limits are enabled, additionally update
+-        // the cached estimated times from the parental controls timer daemon.
+-        if (this._parentalControlsManager.sessionLimitsEnabled()) {
+-            await this._updateEstimatedTimes();
+-            console.debug('TimeLimitsManager: Loaded time estimates from the timer daemon');
+-        }
+-
+         const file = this._historyFile;
+ 
+         let contents;
+@@ -743,34 +1030,6 @@ export const TimeLimitsManager = GObject.registerClass({
+ 
+         this._stateTransitions = newTransitions;
+ 
+-        // Record all of the usage records to the parental controls timer daemon
+-        // if the parental controls session limits are in place.
+-        if (this._parentalControlsManager.sessionLimitsEnabled()) {
+-            const usageRecords = [];
+-
+-            for (var j = 0; j < this._stateTransitions.length - 1; j++) {
+-                const start = this._stateTransitions[j];
+-                const end = this._stateTransitions[j + 1];
+-
+-                // Make sure the transition is correct
+-                if (start['newState'] !== UserState.ACTIVE ||
+-                    end['newState'] !== UserState.INACTIVE)
+-                    continue;
+-
+-                const startSecs = start['wallTimeSecs'];
+-                const endSecs = end['wallTimeSecs'];
+-
+-                // Avoid re-sending the old state transitions
+-                if (endSecs <= this._latestUsageEndSecs)
+-                    continue;
+-
+-                usageRecords.push({startSecs, endSecs});
+-            }
+-
+-            if (usageRecords.length > 0)
+-                await this._recordUsage(usageRecords);
+-        }
+-
+         if (this._stateTransitions.length === 0) {
+             try {
+                 await file.delete(this._cancellable);
+@@ -941,24 +1200,6 @@ export const TimeLimitsManager = GObject.registerClass({
+         if (startOfTodaySecs > this._lastStateChangeTimeSecs)
+             newState = TimeLimitsState.ACTIVE;
+ 
+-        // Work out estimated times for the parental controls session limits calculations.
+-        const [, currentSessionStart, currentSessionEnd, nextSessionStart] = this._estimatedTimes;
+-        const parentalControlsSessionLimitsEnabled = this._parentalControlsManager.sessionLimitsEnabled();
+-
+-        if (parentalControlsSessionLimitsEnabled) {
+-            // Parental controls session limits have either just been enabled
+-            // and the estimated times have not been cached yet, or disabled
+-            // but the manager has not detected that yet, so skip updating state.
+-            if (nextSessionStart === undefined || currentSessionEnd === undefined)
+-                return;
+-        }
+-
+-        const parentalControlsSessionLimitsDebug = parentalControlsSessionLimitsEnabled ? 'current session start: ' +
+-            `${this._unixToString(currentSessionStart)}, current session end: ` +
+-            `${this._unixToString(currentSessionEnd)}` : 'disabled';
+-        console.debug('TimeLimitsManager: Parental controls session limits: ' +
+-            `${parentalControlsSessionLimitsDebug}`);
+-
+         // Work out how much time the user has spent at the screen today
+         // for the wellbeing daily limit calculations.
+         const activeTimeTodaySecs = this._calculateActiveTimeTodaySecs(nowSecs, startOfTodaySecs);
+@@ -970,43 +1211,49 @@ export const TimeLimitsManager = GObject.registerClass({
+             `${activeTimeTodaySecs}s, daily limit ${wellbeingDailyLimitDebug}`);
+ 
+ 
+-        // Update TimeLimitsState. When the user is inactive, there's no point
+-        // scheduling anything until they become active again.
+-        if (parentalControlsSessionLimitsEnabled) {
+-            if (nextSessionStart <= nowSecs) {
+-                // Just entered daily schedule or a new day, so update cached
+-                // estimated times, which will perform state update afterwards.
+-                this._updateEstimatedTimes();
+-                return;
++        // Update TimeLimitsState, and work out when it needs to be looked at
++        // again. When the user is inactive, there's no point scheduling anything
++        // until they become active again, unless they are waiting for a limit to
++        // be reset.
++        let wakeupSecs = null;
++
++        if (this._period.limited) {
++            const {active, estimate, retrySecs} = this._period;
++
++            // Normally the timer daemon would have been asked again by now, but
++            // don’t give the user unlimited time if it’s failing.
++            if (active && estimate !== null && nowSecs >= estimate.sessionEndSecs)
++                this._sessionLimitReached = true;
++
++            if (this._sessionLimitReached) {
++                newState = TimeLimitsState.LIMIT_REACHED;
++                wakeupSecs = estimate?.nextSessionStartSecs ?? null;
++            } else {
++                newState = TimeLimitsState.ACTIVE;
++                if (active)
++                    wakeupSecs = estimate?.sessionEndSecs ?? null;
+             }
+ 
+-            if (nowSecs >= currentSessionEnd) {
+-                newState = TimeLimitsState.LIMIT_REACHED;
+-
+-                // Schedule an update for when the session limit will be reset again.
+-                this._scheduleUpdateState(nextSessionStart - nowSecs);
+-            } else if (this._userState === UserState.ACTIVE) {
+-                newState = TimeLimitsState.ACTIVE;
+-
+-                // Schedule an update for when we expect the session limit will be reached.
+-                this._scheduleUpdateState(currentSessionEnd - nowSecs);
++            // If something is due already, that’s what is being retried, so don’t
++            // let it bypass the delay.
++            if (retrySecs !== null) {
++                wakeupSecs = wakeupSecs > nowSecs
++                    ? Math.min(wakeupSecs, retrySecs) : retrySecs;
+             }
+         } else if (wellbeingDailyLimitEnabled && activeTimeTodaySecs >= wellbeingDailyLimitSecs) {
+             newState = TimeLimitsState.LIMIT_REACHED;
+-
+-            // Schedule an update for when the daily limit will be reset again.
+-            this._scheduleUpdateState(startOfTomorrowSecs - nowSecs);
++            wakeupSecs = startOfTomorrowSecs;
+         } else if (this._userState === UserState.ACTIVE) {
+             newState = TimeLimitsState.ACTIVE;
+-
+-            // Schedule an update for when we expect the wellbeing daily limit will be reached.
+             if (wellbeingDailyLimitEnabled)
+-                this._scheduleUpdateState(wellbeingDailyLimitSecs - activeTimeTodaySecs);
+-        } else {
+-            // User is inactive, so no point scheduling anything until they become
+-            // active again.
++                wakeupSecs = nowSecs + wellbeingDailyLimitSecs - activeTimeTodaySecs;
+         }
+ 
++        if (wakeupSecs !== null)
++            this._scheduleWakeup(wakeupSecs - nowSecs);
++        else
++            this._cancelWakeup();
++
+         // Update the saved state.
+         if (newState !== this._state) {
+             console.debug('TimeLimitsManager: State changed from ' +
+@@ -1023,19 +1270,66 @@ export const TimeLimitsManager = GObject.registerClass({
+         }
+     }
+ 
+-    _scheduleUpdateState(timeout) {
+-        if (this._timerId !== 0)
+-            this._clock.sourceRemove(this._timerId);
++    /**
++     * Called when the state might need to change due to the passage of time.
++     *
++     * This never relies on what was expected to happen at this time when the
++     * wakeup was scheduled, so it’s harmless for it to be called too early or
++     * unnecessarily.
++     */
++    _onWakeup() {
++        const period = this._period;
++
++        if (period.limited) {
++            const isWaiting = this._syncQueued || this._syncRunning;
++
++            // This is updated once the daemon has replied
++            period.retrySecs = this.getCurrentTime() + SYNC_RETRY_TIME_SECONDS;
++            if (isWaiting) {
++                // Don’t lose this if the shell is interrupted before the reply
++                this._collectUsage();
++                this._storeUnrecordedUsage();
++            } else {
++                this._syncWithTimer();
++            }
++
++            // The daemon normally replies immediately. Give it a chance to do so
++            // when the limit is expected to be reached, but don’t rely on it.
++            if (!isWaiting && period.active && period.estimate !== null &&
++                this.getCurrentTime() >= period.estimate.sessionEndSecs) {
++                this._scheduleWakeup(SYNC_WAIT_TIME_SECONDS);
++                return;
++            }
++        }
++
++        // This also schedules the next wakeup, so that the limit is still
++        // reached on time if the daemon takes too long to reply.
++        this._updateState();
++    }
++
++    _cancelWakeup() {
++        if (this._wakeupId !== 0)
++            this._clock.sourceRemove(this._wakeupId);
++        this._wakeupId = 0;
++    }
++
++    /**
++     * Schedule a call to `_onWakeup()`, replacing any previously scheduled one.
++     *
++     * @param {number} timeout Time until the wakeup, in seconds.
++     */
++    _scheduleWakeup(timeout) {
++        this._cancelWakeup();
+ 
+         // Round up to avoid spinning
+-        const timeoutSeconds = Math.ceil(timeout);
++        const timeoutSeconds = Math.max(Math.ceil(timeout), 1);
+ 
+-        console.debug(`TimeLimitsManager: Scheduling state update in ${timeoutSeconds}s`);
++        console.debug(`TimeLimitsManager: Scheduling wakeup in ${timeoutSeconds}s`);
+ 
+-        this._timerId = this._clock.timeoutAddSeconds(GLib.PRIORITY_DEFAULT, timeoutSeconds, () => {
+-            this._timerId = 0;
+-            console.debug('TimeLimitsManager: Scheduled state update');
+-            this._updateState();
++        this._wakeupId = this._clock.timeoutAddSeconds(GLib.PRIORITY_DEFAULT, timeoutSeconds, () => {
++            this._wakeupId = 0;
++            console.debug('TimeLimitsManager: Scheduled wakeup');
++            this._onWakeup();
+             return GLib.SOURCE_REMOVE;
+         });
+     }
+@@ -1086,8 +1380,7 @@ export const TimeLimitsManager = GObject.registerClass({
+                 this._userState === UserState.INACTIVE)
+                 return 0;
+ 
+-            const [, , currentSessionEnd] = this._estimatedTimes;
+-            return currentSessionEnd;
++            return this._period.estimate?.sessionEndSecs ?? 0;
+         }
+ 
+         // Handle wellbeing daily limit otherwise
+diff --git a/tests/unit/timeLimitsManager.js b/tests/unit/timeLimitsManager.js
+index d7c5a1724..a6b240c10 100644
+--- a/tests/unit/timeLimitsManager.js
++++ b/tests/unit/timeLimitsManager.js
+@@ -92,19 +92,37 @@ class TestHarness {
+ 
+         this._historyFile = file;
+ 
++        // Same for the usage which hasn’t been recorded to the timer daemon yet
++        const [usageFile, usageStream] = Gio.File.new_tmp('gnome-shell-time-limits-manager-test-usage-XXXXXX.json');
++        usageStream.close(null);
++        usageFile.delete(null);
++        this._unrecordedUsageFile = usageFile;
++
+         this._sessionLimitsEnabled = sessionLimitsEnabled;
+         this._limitReached = false;
+         this._currentSessionStartTimeSecs = 0;
+         this._currentSessionEstimatedEndTimeSecs = GLib.MAX_UINT64;
+         this._nextSessionStartTimeSecs = GLib.MAX_UINT64;
+         this._nextSessionEstimatedEndTimeSecs = GLib.MAX_UINT64;
++        this._recordedUsage = [];
++        this._estimatedTimesCallback = null;
++        this._timerChildFailing = false;
++        this._timerChildRecordFailing = false;
++        this._timerChildDelaySecs = 0;
++        this._timerChildRecordDelaySecs = 0;
++        this._timerChildBusy = false;
++        this._recordUsageCalls = 0;
++        this._estimateCalls = 0;
++        this._loginUserDelaySecs = 0;
++        this._timerChildHanging = false;
++        this._inhibited = false;
+ 
+         // And a mock D-Bus proxy for logind.
+         const harness = this;
+ 
+         class MockInhibitor {
+             close(unusedCancellable) {
+-                // No-op for mock purposes
++                harness._inhibited = false;
+             }
+         }
+ 
+@@ -126,7 +144,7 @@ class TestHarness {
+ 
+             /* eslint-disable-next-line require-await */
+             async inhibit(unusedReason, unusedCancellable) {
+-                // Basically a no-op for mock purposes
++                harness._inhibited = true;
+                 return new MockInhibitor();
+             }
+ 
+@@ -165,11 +183,13 @@ class TestHarness {
+     }
+ 
+     _cleanup() {
+-        try {
+-            this._historyFile?.delete(null);
+-        } catch (e) {
+-            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+-                throw e;
++        for (const file of [this._historyFile, this._unrecordedUsageFile]) {
++            try {
++                file.delete(null);
++            } catch (e) {
++                if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
++                    throw e;
++            }
+         }
+     }
+ 
+@@ -286,8 +306,10 @@ class TestHarness {
+      * @param {string} timeStr Date/Time the prepare-for-sleep event happens,
+      *    in ISO 8601 format.
+      * @param {number} duration Duration of the sleep/suspend period, in seconds
++     * @param {number} delaySecs Time between the prepare-for-sleep event and
++     *    actually sleeping, in seconds
+      */
+-    addSleepAndResumeEvent(timeStr, duration) {
++    addSleepAndResumeEvent(timeStr, duration, delaySecs = 1) {
+         this._insertEvent({
+             type: 'preparing-for-sleep-state-change',
+             time: TestHarness.timeStrToSecs(timeStr),
+@@ -295,7 +317,7 @@ class TestHarness {
+         });
+         this._insertEvent({
+             type: 'time-change',
+-            time: TestHarness.timeStrToSecs(timeStr) + 1,
++            time: TestHarness.timeStrToSecs(timeStr) + delaySecs,
+             newTime: TestHarness.timeStrToSecs(timeStr) + duration - 1,
+             callback: null,
+         });
+@@ -473,8 +495,8 @@ class TestHarness {
+     /**
+      * Add a state assertion event to the event queue. This is a specialised
+      * form of `addAssertionEvent()` which asserts that the given
+-     * start and end date/times of the most recent usage recording equal the
+-     * expected values at date/time `timeStr`.
++     * start and end date/times of the most recent usage known to the mock timer
++     * daemon (after merging overlapping records) equal the expected values at date/time `timeStr`.
+      *
+      * @param {string} timeStr Date/Time to check the times at, in ISO 8601
+      *    format.
+@@ -483,7 +505,7 @@ class TestHarness {
+      */
+     expectUsage(timeStr, startStr, endStr) {
+         return this.addAssertionEvent(timeStr, () => {
+-            const [start, end] = this._timeStore;
++            const [start, end] = this.mergedUsage.at(-1);
+             expect(start)
+                 .withContext('start')
+                 .toEqual(TestHarness.timeStrToSecs(startStr));
+@@ -575,7 +597,8 @@ class TestHarness {
+             this.mockLoginUserFactory,
+             this.mockSettingsFactory,
+             this.mockParentalControlsManagerFactory,
+-            this.mockTimerChildProxyFactory);
++            this.mockTimerChildProxyFactory,
++            this._unrecordedUsageFile);
+     }
+ 
+     /**
+@@ -609,7 +632,15 @@ class TestHarness {
+     get mockLoginUserFactory() {
+         return {
+             newAsync: () => {
+-                return this._mockLoginUser;
++                if (this._loginUserDelaySecs === 0)
++                    return this._mockLoginUser;
++
++                return new Promise(resolve => {
++                    this.addTimeoutEvent(this._loginUserDelaySecs, () => {
++                        resolve(this._mockLoginUser);
++                        return GLib.SOURCE_REMOVE;
++                    });
++                });
+             },
+         };
+     }
+@@ -651,6 +682,189 @@ class TestHarness {
+         };
+     }
+ 
++    /**
++     * Configure a dynamic estimator for `GetEstimatedTimesAsync()`, simulating
++     * `malcontent-timerd` computing session end times from the current wall
++     * clock and recorded usage spans. When set, `RecordUsageAsync()` also
++     * emits `EstimatedTimesChanged`, matching the real daemon.
++     *
++     * @param {Function} callback Function `(nowSecs, recordedUsage)` returning
++     *    a `[limitReached, currentSessionStart, currentSessionEnd, nextSessionStart, nextSessionEnd]` tuple.
++     */
++    setEstimatedTimesCallback(callback) {
++        this._estimatedTimesCallback = callback;
++    }
++
++    /**
++     * Add an event which makes all calls to the mock timer child proxy fail (or
++     * succeed again) from date/time `timeStr`.
++     *
++     * @param {string} timeStr Date/Time the event happens, in ISO 8601 format.
++     * @param {boolean} failing Whether calls should fail.
++     */
++    addTimerChildFailingEvent(timeStr, failing) {
++        return this.addAssertionEvent(timeStr, () => {
++            this._timerChildFailing = failing;
++        });
++    }
++
++    /**
++     * Add an event which makes all calls to the mock timer child proxy never
++     * return from date/time `timeStr`.
++     *
++     * @param {string} timeStr Date/Time the event happens, in ISO 8601 format.
++     */
++    addTimerChildHangingEvent(timeStr) {
++        return this.addAssertionEvent(timeStr, () => {
++            this._timerChildHanging = true;
++        });
++    }
++
++    /**
++     * Delay the replies to `GetEstimatedTimesAsync()` from date/time `timeStr`.
++     * The replies are still calculated at the time of the call.
++     *
++     * @param {string} timeStr Date/Time the event happens, in ISO 8601 format.
++     * @param {number} delaySecs Delay in seconds.
++     */
++    addTimerChildDelayEvent(timeStr, delaySecs) {
++        return this.addAssertionEvent(timeStr, () => {
++            this._timerChildDelaySecs = delaySecs;
++        });
++    }
++
++    /**
++     * Like `addTimerChildFailingEvent()`, but only for `RecordUsageAsync()`.
++     *
++     * @param {string} timeStr Date/Time the event happens, in ISO 8601 format.
++     * @param {boolean} failing Whether calls should fail.
++     */
++    addTimerChildRecordFailingEvent(timeStr, failing) {
++        return this.addAssertionEvent(timeStr, () => {
++            this._timerChildRecordFailing = failing;
++        });
++    }
++
++    /**
++     * Delay the replies to `RecordUsageAsync()` from date/time `timeStr`. The
++     * usage is still recorded at the time of the call.
++     *
++     * @param {string} timeStr Date/Time the event happens, in ISO 8601 format.
++     * @param {number} delaySecs Delay in seconds.
++     */
++    addTimerChildRecordDelayEvent(timeStr, delaySecs) {
++        return this.addAssertionEvent(timeStr, () => {
++            this._timerChildRecordDelaySecs = delaySecs;
++        });
++    }
++
++    /**
++     * Delay getting the logind user proxy when starting the manager.
++     *
++     * @param {number} delaySecs Delay in seconds.
++     */
++    setLoginUserDelay(delaySecs) {
++        this._loginUserDelaySecs = delaySecs;
++    }
++
++    /**
++     * Set the initial idle hint reported by logind.
++     *
++     * @param {boolean} idleHint Idle hint.
++     */
++    setInitialIdleHint(idleHint) {
++        this._currentUserIdleHint = idleHint;
++    }
++
++    /**
++     * Usage recorded to the mock timer daemon, as an array of start and end times.
++     */
++    get recordedUsage() {
++        return this._recordedUsage;
++    }
++
++    /**
++     * Whether the manager is currently delaying sleep.
++     */
++    get inhibited() {
++        return this._inhibited;
++    }
++
++    /**
++     * Number of calls to `GetEstimatedTimesAsync()`, including failed ones.
++     */
++    get estimateCalls() {
++        return this._estimateCalls;
++    }
++
++    /**
++     * Number of successful calls to `RecordUsageAsync()`.
++     */
++    get recordUsageCalls() {
++        return this._recordUsageCalls;
++    }
++
++    /**
++     * Contents of the file with the usage which hasn’t been recorded to the
++     * timer daemon yet, or null if it doesn’t exist.
++     */
++    get unrecordedUsageFileContents() {
++        if (!this._unrecordedUsageFile.query_exists(null))
++            return null;
++        const [, contents] = this._unrecordedUsageFile.load_contents(null);
++        return new TextDecoder().decode(contents);
++    }
++
++    set unrecordedUsageFileContents(contents) {
++        this._unrecordedUsageFile.replace_contents(contents, null, false,
++            Gio.FileCreateFlags.NONE, null);
++    }
++
++    /**
++     * Usage recorded to the mock timer daemon, sorted and with overlapping
++     * records merged. `malcontent-timerd` does this when storing them.
++     */
++    get mergedUsage() {
++        const merged = [];
++        for (const [startSecs, endSecs] of this._recordedUsage.toSorted((a, b) => a[0] - b[0])) {
++            const last = merged.at(-1);
++            if (last && last[1] >= startSecs)
++                last[1] = Math.max(last[1], endSecs);
++            else
++                merged.push([startSecs, endSecs]);
++        }
++        return merged;
++    }
++
++    /**
++     * Add an assertion event which checks all the usage known to the mock timer
++     * daemon.
++     *
++     * @param {string} timeStr Date/Time to check at, in ISO 8601 format.
++     * @param {Array<string[]>} expectedUsage Expected start and end date/times
++     *    after merging overlapping records, in ISO 8601 format.
++     */
++    expectAllUsage(timeStr, expectedUsage) {
++        return this.addAssertionEvent(timeStr, () => {
++            const usage = this.mergedUsage.map(
++                times => times.map(secs => this._timeSecsToStr(secs)));
++            expect(usage).withContext(`${timeStr} usage`).toEqual(expectedUsage);
++        });
++    }
++
++    /**
++     * Add an event which emits `EstimatedTimesChanged` without anything having
++     * changed for this user. `malcontent-timerd` does this when the limits or
++     * usage of another user change.
++     *
++     * @param {string} timeStr Date/Time the event happens, in ISO 8601 format.
++     */
++    addUnrelatedEstimatedTimesChangedEvent(timeStr) {
++        return this.addAssertionEvent(timeStr, () => {
++            this._timerChildProxyEstimatedTimesChangedCallback();
++        });
++    }
++
+     /**
+      * Get a mock timer child proxy factory for use in the `TimeLimitsManager`
+      * under test. This is an object providing constructors for `TimerChildProxy`
+@@ -676,17 +890,90 @@ class TestHarness {
+                         this._timerChildProxyEstimatedTimesChangedCallback = estimatedTimesChangedCallback;
+                     },
+                     RecordUsageAsync: args => {
+-                        return new Promise(resolve => {
+-                            const [[startSecs, endSecs]] = args;
+-                            this._timeStore = [startSecs, endSecs];
+-                            resolve();
++                        return new Promise((resolve, reject) => {
++                            if (this._timerChildHanging)
++                                return;
++
++                            if (this._timerChildFailing || this._timerChildRecordFailing) {
++                                reject(new Error('Mock timer daemon failure'));
++                                return;
++                            }
++
++                            // The real daemon doesn’t support concurrent operations
++                            if (this._timerChildBusy) {
++                                fail('RecordUsage() called while the timer daemon is busy');
++                                reject(new Error('Mock timer daemon busy'));
++                                return;
++                            }
++
++                            for (const [startSecs, endSecs] of args) {
++                                if (startSecs >= endSecs)
++                                    fail(`Invalid usage record ${startSecs}–${endSecs}`);
++
++                                // The real daemon rejects all records in this case
++                                if (endSecs > this._currentTimeSecs) {
++                                    fail(`Usage record ${startSecs}–${endSecs} ends in the future`);
++                                    reject(new Error('End time in the future'));
++                                    return;
++                                }
++                            }
++
++                            for (const [startSecs, endSecs] of args)
++                                this._recordedUsage.push([startSecs, endSecs]);
++
++                            this._recordUsageCalls++;
++
++                            const reply = () => {
++                                this._timerChildBusy = false;
++                                // The signal is emitted before the reply is sent
++                                if (this._estimatedTimesCallback)
++                                    this._timerChildProxyEstimatedTimesChangedCallback?.();
++                                resolve();
++                                return GLib.SOURCE_REMOVE;
++                            };
++
++                            if (this._timerChildRecordDelaySecs === 0) {
++                                reply();
++                            } else {
++                                this._timerChildBusy = true;
++                                this.addTimeoutEvent(this._timerChildRecordDelaySecs, reply);
++                            }
+                         });
+                     },
+                     GetEstimatedTimesAsync: _ => {
+-                        return new Promise(resolve => {
++                        this._estimateCalls++;
++                        return new Promise((resolve, reject) => {
++                            if (this._timerChildHanging)
++                                return;
++
++                            if (this._timerChildFailing) {
++                                reject(new Error('Mock timer daemon failure'));
++                                return;
++                            }
++
++                            if (this._estimatedTimesCallback) {
++                                const reply = [this._currentTimeSecs, {
++                                    '': this._estimatedTimesCallback(
++                                        this._currentTimeSecs, this._recordedUsage),
++                                }];
++
++                                if (this._timerChildDelaySecs === 0) {
++                                    resolve(reply);
++                                } else {
++                                    this._timerChildBusy = true;
++                                    this.addTimeoutEvent(this._timerChildDelaySecs, () => {
++                                        this._timerChildBusy = false;
++                                        resolve(reply);
++                                        return GLib.SOURCE_REMOVE;
++                                    });
++                                }
++                                return;
++                            }
++
+                             resolve([0, {
+                                 '': [
+-                                    this._limitReached,
++                                    this._limitReached ||
++                                        this._currentSessionEstimatedEndTimeSecs <= this._currentTimeSecs,
+                                     this._currentSessionStartTimeSecs,
+                                     this._currentSessionEstimatedEndTimeSecs,
+                                     this._nextSessionStartTimeSecs,
+@@ -768,6 +1055,11 @@ class TestHarness {
+             }
+             break;
+         case 'time-change':
++            // Timeouts use the monotonic clock, so they’re unaffected by this
++            for (const timeout of this._events.filter(({type}) => type === 'timeout'))
++                timeout.time += event.newTime - this._currentTimeSecs;
++            this._events.sort((x, y) => x.time - y.time);
++
+             this._clockOffset += event.newTime - this._currentTimeSecs;
+             this._currentTimeSecs = event.newTime;
+ 
+@@ -1244,7 +1536,7 @@ describe('Time limits manager', () => {
+         // which means the child has more time remaining
+         harness.addTimerChildProxyEstimatedTimesChangedEvent(
+             '2024-06-01T15:30:00Z',
+-            true,
++            false,
+             TestHarness.timeStrToSecs('2024-06-01T10:00:00Z'),
+             TestHarness.timeStrToSecs('2024-06-01T16:00:00Z'),
+             TestHarness.timeStrToSecs('2024-06-02T00:00:00Z'),
+@@ -1775,4 +2067,896 @@ describe('Time limits manager', () => {
+ 
+         harness.run();
+     });
++
++    function createMockTimerDaemon(dailyLimitSecs, scheduleEndStr, nextSessionStartStr) {
++        const scheduleEndSecs = TestHarness.timeStrToSecs(scheduleEndStr);
++        const nextSessionStartSecs = TestHarness.timeStrToSecs(nextSessionStartStr);
++
++        return (nowSecs, recordedUsage) => {
++            // Overlapping records are merged
++            let usedSecs = 0;
++            let latestEndSecs = 0;
++            for (const [startSecs, endSecs] of recordedUsage.toSorted((a, b) => a[0] - b[0])) {
++                usedSecs += Math.max(endSecs - Math.max(startSecs, latestEndSecs), 0);
++                latestEndSecs = Math.max(latestEndSecs, endSecs);
++            }
++
++            const remainingSecs = Math.max(dailyLimitSecs - usedSecs, 0);
++            const sessionEndSecs = Math.min(nowSecs + remainingSecs, scheduleEndSecs);
++
++            return [
++                nowSecs >= sessionEndSecs,
++                nowSecs,
++                sessionEndSecs,
++                nextSessionStartSecs,
++                nextSessionStartSecs + dailyLimitSecs,
++            ];
++        };
++    }
++
++    it('doesn’t count usage when asleep/suspended with parental controls', () => {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': false,
++                'daily-limit-enabled': false,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        }, null, true);
++        harness.setEstimatedTimesCallback(createMockTimerDaemon(
++            90 * 60,
++            '2024-06-01T19:00:00Z',
++            '2024-06-02T01:00:00Z'
++        ));
++        harness.initializeMockClock('2024-06-01T08:43:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // Use 20 min of the 90 min daily limit.
++        harness.expectProperties('2024-06-01T08:43:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T10:13:00Z'),
++            'shouldLockSession': false,
++        });
++
++        // Suspend for 8h15m (well past the pre-suspend 10:13 estimate).
++        harness.addSleepAndResumeEvent('2024-06-01T09:03:00Z', 8 * 60 * 60 + 15 * 60);
++
++        // On resume at 17:18, 70 min should remain (until 18:28).
++        harness.expectProperties('2024-06-01T17:18:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T18:28:00Z'),
++            'shouldLockSession': false,
++        });
++        harness.expectState('2024-06-01T18:27:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectProperties('2024-06-01T18:28:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T18:30:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t count usage when inactive with parental controls', () => {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': false,
++                'daily-limit-enabled': false,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        }, null, true);
++        harness.setEstimatedTimesCallback(createMockTimerDaemon(
++            90 * 60,
++            '2024-06-01T19:00:00Z',
++            '2024-06-02T01:00:00Z'
++        ));
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.expectProperties('2024-06-01T09:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T10:30:00Z'),
++            'shouldLockSession': false,
++        });
++
++        // Go idle/locked after 20 min, staying inactive past the stale 10:30 estimate.
++        harness.addLoginUserStateChangeEvent('2024-06-01T09:20:00Z', 'active', true);
++        harness.expectProperties('2024-06-01T11:00:00Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': 0,
++            'shouldLockSession': false,
++        });
++
++        // Become active again at 12:00: 70 min should remain (until 13:10).
++        harness.addLoginUserStateChangeEvent('2024-06-01T12:00:00Z', 'active', false);
++        harness.expectProperties('2024-06-01T12:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T13:10:00Z'),
++            'shouldLockSession': false,
++        });
++        harness.expectState('2024-06-01T13:09:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectProperties('2024-06-01T13:10:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T13:15:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('refreshes parental controls estimate after short inactive period', () => {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': false,
++                'daily-limit-enabled': false,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        }, null, true);
++        harness.setEstimatedTimesCallback(createMockTimerDaemon(
++            60 * 60,
++            '2024-06-01T19:00:00Z',
++            '2024-06-02T01:00:00Z'
++        ));
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.expectProperties('2024-06-01T09:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T10:00:00Z'),
++        });
++
++        // Suspend for 20 min (shorter than the 50 min remaining).
++        harness.addSleepAndResumeEvent('2024-06-01T09:10:00Z', 20 * 60);
++
++        // Estimate should shift forward by 20 min to 10:20, not lock at 10:00.
++        harness.expectProperties('2024-06-01T09:30:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T10:20:00Z'),
++            'shouldLockSession': false,
++        });
++        harness.expectState('2024-06-01T10:00:01Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T10:19:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectProperties('2024-06-01T10:20:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T10:25:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('locks immediately when resuming during parental controls bedtime', () => {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': false,
++                'daily-limit-enabled': false,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        }, null, true);
++        harness.setEstimatedTimesCallback(createMockTimerDaemon(
++            90 * 60,
++            '2024-06-01T19:00:00Z',
++            '2024-06-02T01:00:00Z'
++        ));
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.expectProperties('2024-06-01T09:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T10:30:00Z'),
++            'shouldLockSession': false,
++        });
++
++        // Suspend at 09:20 with 70 min remaining and resume at 20:20 (past 19:00 bedtime).
++        harness.addSleepAndResumeEvent('2024-06-01T09:20:00Z', 11 * 60 * 60);
++
++        harness.expectProperties('2024-06-01T20:20:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T20:25:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    function createParentalControlsHarness(startStr = '2024-06-01T09:00:00Z') {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': false,
++                'daily-limit-enabled': false,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        }, null, true);
++        harness.setEstimatedTimesCallback(createMockTimerDaemon(
++            90 * 60,
++            '2024-06-01T19:00:00Z',
++            '2024-06-02T01:00:00Z'
++        ));
++        harness.initializeMockClock(startStr);
++        return harness;
++    }
++
++    it('doesn’t extend the parental controls limit on unrelated estimate changes', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The usage since 09:00 has not been recorded yet at this point.
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T10:00:00Z');
++        harness.expectProperties('2024-06-01T10:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T10:30:00Z'),
++        });
++
++        // Changes in quick succession, just before the limit.
++        for (let i = 50; i < 60; i++)
++            harness.addUnrelatedEstimatedTimesChangedEvent(`2024-06-01T10:29:${i}Z`);
++
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectProperties('2024-06-01T10:30:10Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('retries if the parental controls daemon fails when resuming', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addSleepAndResumeEvent('2024-06-01T09:10:00Z', 2 * 60 * 60);
++        harness.addTimerChildFailingEvent('2024-06-01T09:10:00Z', true);
++
++        // Don’t lock based on the estimate from before the suspend.
++        harness.expectProperties('2024-06-01T11:10:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': 0,
++        });
++        harness.addTimerChildFailingEvent('2024-06-01T11:10:20Z', false);
++
++        harness.expectProperties('2024-06-01T11:11:00Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T12:30:00Z'),
++        });
++        harness.expectState('2024-06-01T12:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T12:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        harness.shutdownManager('2024-06-01T12:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('enforces the parental controls limit if the daemon fails when it’s reached', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addTimerChildFailingEvent('2024-06-01T10:00:00Z', true);
++        // This refresh fails too, but shouldn’t delay reaching the limit.
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T10:29:50Z');
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectProperties('2024-06-01T10:30:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('updates the parental controls estimate if the clock changes', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // Jump forwards by 2h after 30min of usage, past the old estimate.
++        harness.addTimeChangeEvent('2024-06-01T09:30:00Z', '2024-06-01T11:30:00Z', () => {
++            harness.expectProperties('2024-06-01T11:30:01Z', timeLimitsManager, {
++                'state': TimeLimitsState.ACTIVE,
++                'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T12:30:00Z'),
++            });
++            harness.expectState('2024-06-01T12:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++            harness.expectState('2024-06-01T12:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++            harness.shutdownManager('2024-06-01T12:35:00Z', timeLimitsManager);
++        });
++
++        harness.run();
++    });
++
++    it('resets the parental controls limit while the user is inactive', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++        harness.setEstimatedTimesCallback((nowSecs, recordedUsage) => {
++            // The next day starts at midnight, with a new allowance
++            const midnightSecs = TestHarness.timeStrToSecs('2024-06-02T00:00:00Z');
++            if (nowSecs >= midnightSecs)
++                return [false, 0, nowSecs + 90 * 60, midnightSecs + 24 * 60 * 60, 0];
++
++            return createMockTimerDaemon(90 * 60, '2024-06-01T19:00:00Z',
++                '2024-06-02T00:00:00Z')(nowSecs, recordedUsage);
++        });
++
++        harness.expectState('2024-06-01T10:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++        harness.addLoginUserStateChangeEvent('2024-06-01T10:40:00Z', 'active', true);
++        harness.expectProperties('2024-06-01T23:59:59Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++        harness.expectProperties('2024-06-02T00:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'shouldLockSession': false,
++        });
++
++        harness.shutdownManager('2024-06-02T00:10:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t record adjusted usage again after a clock change and restart', () => {
++        const createHarness = (startStr, historyFileContents = null) => {
++            const harness = new TestHarness({
++                'org.gnome.desktop.screen-time-limits': {
++                    'history-enabled': false,
++                    'daily-limit-enabled': false,
++                    'daily-limit-seconds': 4 * 60 * 60,
++                },
++            }, historyFileContents, true);
++            harness.setEstimatedTimesCallback(createMockTimerDaemon(
++                90 * 60,
++                '2024-06-01T19:00:00Z',
++                '2024-06-02T01:00:00Z'
++            ));
++            harness.initializeMockClock(startStr);
++            return harness;
++        };
++
++        const firstHarness = createHarness('2024-06-01T09:00:00Z');
++        const firstManager = firstHarness.createTimeLimitsManager();
++        let historyFileContents = null;
++
++        // Causes the usage so far to be recorded before the clock changes.
++        firstHarness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T09:20:00Z');
++        firstHarness.addTimeChangeEvent('2024-06-01T09:30:00Z', '2024-06-01T11:30:00Z', () => {
++            firstHarness.shutdownManager('2024-06-01T11:40:00Z', firstManager);
++            firstHarness.addAssertionEvent('2024-06-01T11:40:01Z', () => {
++                const [, contents] = firstHarness.mockHistoryFile.load_contents(null);
++                historyFileContents = new TextDecoder().decode(contents);
++            });
++        });
++        firstHarness.run();
++
++        const secondHarness = createHarness('2024-06-01T14:00:00Z', historyFileContents);
++        secondHarness.recordedUsage.push(...firstHarness.recordedUsage);
++        const secondManager = secondHarness.createTimeLimitsManager();
++
++        // 40min were used, so 50min remain.
++        secondHarness.expectProperties('2024-06-01T14:00:01Z', secondManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T14:50:00Z'),
++        });
++        secondHarness.shutdownManager('2024-06-01T14:10:00Z', secondManager);
++        secondHarness.run();
++    });
++
++    it('doesn’t treat an outdated reply as having reached the parental controls limit', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // Become inactive with 1s remaining. The replies arrive after the time
++        // at which the limit would have been reached.
++        harness.addTimerChildDelayEvent('2024-06-01T10:29:58Z', 2);
++        harness.addLoginUserStateChangeEvent('2024-06-01T10:29:59Z', 'active', true);
++        harness.expectState('2024-06-01T10:35:00Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++
++        // The last second still counts after becoming active again.
++        harness.addLoginUserStateChangeEvent('2024-06-01T11:00:00Z', 'active', false);
++        harness.expectState('2024-06-01T11:00:10Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        harness.shutdownManager('2024-06-01T11:05:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t reach the limit while inactive if the parental controls daemon fails', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addLoginUserStateChangeEvent('2024-06-01T10:20:00Z', 'active', true);
++        harness.addTimerChildFailingEvent('2024-06-01T10:25:00Z', true);
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T10:40:00Z');
++        harness.expectState('2024-06-01T10:45:00Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++
++        harness.shutdownManager('2024-06-01T10:50:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t count usage before the user’s state is known', () => {
++        const harness = createParentalControlsHarness();
++        harness.setLoginUserDelay(7);
++        harness.setInitialIdleHint(true);
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addLoginUserStateChangeEvent('2024-06-01T09:10:00Z', 'active', false);
++        harness.addLoginUserStateChangeEvent('2024-06-01T09:20:00Z', 'active', true);
++        harness.addAssertionEvent('2024-06-01T09:20:01Z', () => {
++            const startSecs = harness.recordedUsage.map(([start]) => start);
++            expect(Math.min(...startSecs))
++                .withContext('Start of recorded usage')
++                .toEqual(TestHarness.timeStrToSecs('2024-06-01T09:10:00Z'));
++        });
++
++        harness.shutdownManager('2024-06-01T09:30:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t count usage twice if the clock changes before it’s acknowledged', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The usage gets recorded at 09:01, but the reply is only received
++        // after the clock has changed.
++        harness.addTimerChildRecordDelayEvent('2024-06-01T09:00:30Z', 10);
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T09:01:00Z');
++        harness.addTimeChangeEvent('2024-06-01T09:01:05Z', '2024-06-01T10:01:05Z', () => {
++            harness.addTimerChildRecordDelayEvent('2024-06-01T10:02:00Z', 0);
++            harness.addLoginUserStateChangeEvent('2024-06-01T10:11:05Z', 'active', true);
++            harness.expectAllUsage('2024-06-01T10:11:30Z', [
++                ['2024-06-01T09:00:00Z', '2024-06-01T09:01:05Z'],
++                ['2024-06-01T10:01:05Z', '2024-06-01T10:11:05Z'],
++            ]);
++            harness.shutdownManager('2024-06-01T10:15:00Z', timeLimitsManager);
++        });
++
++        harness.run();
++    });
++
++    it('keeps recording usage after the clock was moved backwards', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // Nothing since 09:00 has been recorded when the clock changes, and the
++        // daemon doesn’t accept it as long as it’s in the future.
++        harness.addTimeChangeEvent('2024-06-01T09:04:00Z', '2024-06-01T08:00:00Z', () => {
++            harness.addLoginUserStateChangeEvent('2024-06-01T08:20:00Z', 'active', true);
++            harness.expectAllUsage('2024-06-01T08:20:01Z', [
++                ['2024-06-01T08:00:00Z', '2024-06-01T08:20:00Z'],
++            ]);
++
++            harness.addLoginUserStateChangeEvent('2024-06-01T09:30:00Z', 'active', false);
++            harness.expectAllUsage('2024-06-01T09:30:01Z', [
++                ['2024-06-01T08:00:00Z', '2024-06-01T08:20:00Z'],
++                ['2024-06-01T09:00:00Z', '2024-06-01T09:04:00Z'],
++            ]);
++            harness.shutdownManager('2024-06-01T09:40:00Z', timeLimitsManager);
++        });
++
++        harness.run();
++    });
++
++    it('doesn’t apply an old verdict when enabling parental controls again', () => {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': true,
++                'daily-limit-enabled': true,
++                'daily-limit-seconds': 60 * 60,
++            },
++        }, null, true);
++        let dailyLimitSecs = 90 * 60;
++        harness.setEstimatedTimesCallback((nowSecs, recordedUsage) => {
++            return createMockTimerDaemon(dailyLimitSecs, '2024-06-01T19:00:00Z',
++                '2024-06-02T01:00:00Z')(nowSecs, recordedUsage);
++        });
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // Only the wellbeing limit applies in between. It’s reached, but
++        // doesn’t lock the screen.
++        harness.addParentalControlsManagerSessionLimitsChangedEvent('2024-06-01T10:00:00Z', false);
++        harness.expectProperties('2024-06-01T10:50:00Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': false,
++        });
++
++        // Enable a longer limit after the old one would have been reached. The
++        // daemon takes a while to reply.
++        harness.addAssertionEvent('2024-06-01T10:55:00Z', () => {
++            dailyLimitSecs = 180 * 60;
++        });
++        harness.addTimerChildDelayEvent('2024-06-01T10:55:00Z', 5);
++        harness.addParentalControlsManagerSessionLimitsChangedEvent('2024-06-01T11:00:00Z', true);
++        for (const time of ['11:00:00', '11:00:03', '11:00:10']) {
++            harness.expectProperties(`2024-06-01T${time}Z`, timeLimitsManager, {
++                'state': TimeLimitsState.ACTIVE,
++                'shouldLockSession': false,
++            });
++        }
++
++        // What was used while the limits were disabled counts too.
++        harness.expectState('2024-06-01T11:59:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T12:00:10Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        harness.shutdownManager('2024-06-01T12:10:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('locks when resuming during bedtime even if usage can’t be recorded', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addTimerChildRecordFailingEvent('2024-06-01T09:10:00Z', true);
++        harness.addSleepAndResumeEvent('2024-06-01T09:20:00Z', 11 * 60 * 60);
++        harness.expectProperties('2024-06-01T20:20:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        // The usage isn’t lost.
++        harness.addTimerChildRecordFailingEvent('2024-06-01T20:20:10Z', false);
++        harness.addLoginUserStateChangeEvent('2024-06-01T20:21:00Z', 'active', true);
++        harness.expectAllUsage('2024-06-01T20:21:01Z', [
++            ['2024-06-01T09:00:00Z', '2024-06-01T09:20:00Z'],
++            ['2024-06-01T20:20:00Z', '2024-06-01T20:21:00Z'],
++        ]);
++
++        harness.shutdownManager('2024-06-01T20:25:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t extend the parental controls limit if usage can’t be recorded', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // From then on the daemon thinks that nothing gets used any more.
++        harness.addTimerChildRecordFailingEvent('2024-06-01T09:00:10Z', true);
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T10:00:00Z');
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T10:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        // Neither when becoming inactive as a result of locking the screen.
++        harness.addLoginUserStateChangeEvent('2024-06-01T10:30:10Z', 'active', true);
++        harness.expectState('2024-06-01T10:40:00Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        harness.shutdownManager('2024-06-01T10:45:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('keeps usage which is partly in the future after the clock was moved backwards', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The user stops being active right after the clock change, so they’re
++        // not active during the minute which happens twice.
++        harness.addTimeChangeEvent('2024-06-01T09:02:40Z', '2024-06-01T09:01:40Z', () => {
++            harness.addLoginUserStateChangeEvent('2024-06-01T09:01:40Z', 'active', true);
++            harness.expectAllUsage('2024-06-01T09:01:41Z', [
++                ['2024-06-01T09:00:00Z', '2024-06-01T09:01:40Z'],
++            ]);
++
++            harness.addLoginUserStateChangeEvent('2024-06-01T09:10:00Z', 'active', false);
++            harness.expectAllUsage('2024-06-01T09:10:01Z', [
++                ['2024-06-01T09:00:00Z', '2024-06-01T09:02:40Z'],
++            ]);
++            harness.shutdownManager('2024-06-01T09:20:00Z', timeLimitsManager);
++        });
++
++        harness.run();
++    });
++
++    it('records usage after a restart if that failed on shutdown', () => {
++        const firstHarness = createParentalControlsHarness();
++        const firstManager = firstHarness.createTimeLimitsManager();
++        let unrecordedUsage = null;
++
++        // The clock change must not affect what’s recorded later.
++        firstHarness.addTimerChildFailingEvent('2024-06-01T09:00:01Z', true);
++        firstHarness.addTimeChangeEvent('2024-06-01T09:20:00Z', '2024-06-01T10:20:00Z', () => {
++            firstHarness.shutdownManager('2024-06-01T10:25:00Z', firstManager);
++            firstHarness.addAssertionEvent('2024-06-01T10:25:01Z', () => {
++                unrecordedUsage = firstHarness.unrecordedUsageFileContents;
++            });
++        });
++        firstHarness.run();
++
++        const secondHarness = createParentalControlsHarness('2024-06-01T14:00:00Z');
++        secondHarness.unrecordedUsageFileContents = unrecordedUsage ?? '';
++        const secondManager = secondHarness.createTimeLimitsManager();
++
++        // 25min of the 90min daily limit were used.
++        secondHarness.expectProperties('2024-06-01T14:00:01Z', secondManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T15:05:00Z'),
++        });
++        secondHarness.expectAllUsage('2024-06-01T14:00:01Z', [
++            ['2024-06-01T09:00:00Z', '2024-06-01T09:20:00Z'],
++            ['2024-06-01T10:20:00Z', '2024-06-01T10:25:00Z'],
++        ]);
++        secondHarness.addAssertionEvent('2024-06-01T14:00:02Z', () => {
++            expect(secondHarness.unrecordedUsageFileContents)
++                .withContext('Unrecorded usage file')
++                .toEqual(null);
++        });
++        secondHarness.shutdownManager('2024-06-01T14:10:00Z', secondManager);
++        secondHarness.run();
++    });
++
++    ['not json', '{}', '[null]', '[{"startSecs": 2, "endSecs": 1}]', '[{"startSecs": "1", "endSecs": 2}]'].forEach((contents, idx) => {
++        it(`ignores an invalid unrecorded usage file (test case ${idx + 1})`, () => {
++            const harness = createParentalControlsHarness();
++            harness.unrecordedUsageFileContents = contents;
++            const timeLimitsManager = harness.createTimeLimitsManager();
++
++            harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++            harness.expectState('2024-06-01T10:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++            harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++            harness.run();
++        });
++    });
++
++    it('records usage from the future once the clock catches up while the user is inactive', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // Move the clock backwards by 5min, and go idle before it catches up.
++        harness.addTimeChangeEvent('2024-06-01T09:10:00Z', '2024-06-01T09:05:00Z', () => {
++            harness.addLoginUserStateChangeEvent('2024-06-01T09:06:00Z', 'active', true);
++            harness.expectAllUsage('2024-06-01T09:06:01Z', [
++                ['2024-06-01T09:00:00Z', '2024-06-01T09:06:00Z'],
++            ]);
++
++            // Nothing else happens until then.
++            harness.expectAllUsage('2024-06-01T09:10:02Z', [
++                ['2024-06-01T09:00:00Z', '2024-06-01T09:10:00Z'],
++            ]);
++
++            // There’s nothing left to do after that.
++            let callsBefore = 0;
++            harness.addAssertionEvent('2024-06-01T09:10:03Z', () => {
++                callsBefore = harness.recordUsageCalls;
++            });
++            harness.addAssertionEvent('2024-06-01T09:30:00Z', () => {
++                expect(harness.recordUsageCalls - callsBefore)
++                    .withContext('Calls to RecordUsage()')
++                    .toEqual(0);
++            });
++            harness.shutdownManager('2024-06-01T09:31:00Z', timeLimitsManager);
++        });
++
++        harness.run();
++    });
++
++    it('records usage after a crash if the parental controls daemon was failing', () => {
++        const firstHarness = createParentalControlsHarness();
++        const firstManager = firstHarness.createTimeLimitsManager();
++        let unrecordedUsage = null;
++
++        // Several attempts fail, but that doesn’t make the file grow. The signal
++        // causes the first one, and there’s another one every 30s after that.
++        firstHarness.addTimerChildFailingEvent('2024-06-01T09:00:01Z', true);
++        firstHarness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T09:20:00Z');
++        firstHarness.addAssertionEvent('2024-06-01T09:25:10Z', () => {
++            unrecordedUsage = firstHarness.unrecordedUsageFileContents;
++            expect(JSON.parse(unrecordedUsage))
++                .withContext('Unrecorded usage file contents')
++                .toEqual([{
++                    startSecs: TestHarness.timeStrToSecs('2024-06-01T09:00:00Z'),
++                    endSecs: TestHarness.timeStrToSecs('2024-06-01T09:25:00Z'),
++                }]);
++        });
++        firstHarness.shutdownManager('2024-06-01T09:26:00Z', firstManager);
++        firstHarness.run();
++
++        const secondHarness = createParentalControlsHarness('2024-06-01T14:00:00Z');
++        secondHarness.unrecordedUsageFileContents = unrecordedUsage;
++        const secondManager = secondHarness.createTimeLimitsManager();
++
++        secondHarness.expectAllUsage('2024-06-01T14:00:01Z', [
++            ['2024-06-01T09:00:00Z', '2024-06-01T09:25:00Z'],
++        ]);
++        secondHarness.shutdownManager('2024-06-01T14:10:00Z', secondManager);
++        secondHarness.run();
++    });
++
++    it('records usage after a crash while waiting for the parental controls daemon', () => {
++        const firstHarness = createParentalControlsHarness();
++        const firstManager = firstHarness.createTimeLimitsManager();
++        let unrecordedUsage = null;
++
++        // This causes usage to be recorded, but there’s never a reply.
++        firstHarness.addTimerChildHangingEvent('2024-06-01T09:04:00Z');
++        firstHarness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T09:04:30Z');
++        firstHarness.addAssertionEvent('2024-06-01T09:04:31Z', () => {
++            unrecordedUsage = firstHarness.unrecordedUsageFileContents;
++        });
++        firstHarness.shutdownManager('2024-06-01T09:04:40Z', firstManager);
++        firstHarness.run();
++
++        const secondHarness = createParentalControlsHarness('2024-06-01T14:00:00Z');
++        secondHarness.unrecordedUsageFileContents = unrecordedUsage ?? '';
++        const secondManager = secondHarness.createTimeLimitsManager();
++
++        secondHarness.expectAllUsage('2024-06-01T14:00:01Z', [
++            ['2024-06-01T09:00:00Z', '2024-06-01T09:04:30Z'],
++        ]);
++        secondHarness.shutdownManager('2024-06-01T14:10:00Z', secondManager);
++        secondHarness.run();
++    });
++
++    it('doesn’t block shutdown if the parental controls daemon hangs', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++        let finished = false;
++
++        harness.addTimerChildHangingEvent('2024-06-01T09:10:00Z');
++        harness.addAssertionEvent('2024-06-01T09:20:00Z', () => {
++            timeLimitsManager.shutdown().then(() => (finished = true)).catch(fail);
++        });
++        // systemd kills the shell after 5s.
++        harness.addAssertionEvent('2024-06-01T09:20:04Z', () => {
++            expect(finished).withContext('Shutdown finished').toBeTrue();
++        });
++
++        harness.run();
++    });
++
++    it('doesn’t block suspending if the parental controls daemon hangs', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addTimerChildHangingEvent('2024-06-01T09:10:00Z');
++        harness.addAssertionEvent('2024-06-01T09:19:59Z', () => {
++            expect(harness.inhibited).withContext('Inhibited before').toBeTrue();
++        });
++        // logind ignores inhibitors after 5s.
++        harness.addSleepAndResumeEvent('2024-06-01T09:20:00Z', 2 * 60 * 60, 5);
++        harness.addAssertionEvent('2024-06-01T09:20:04Z', () => {
++            expect(harness.inhibited).withContext('Inhibited').toBeFalse();
++        });
++
++        // The history must not be adjusted by the time spent asleep.
++        harness.shutdownManager('2024-06-01T11:30:00Z', timeLimitsManager);
++        harness.addAssertionEvent('2024-06-01T11:30:05Z', () => {
++            const [, contents] = harness.mockHistoryFile.load_contents(null);
++            const times = JSON.parse(new TextDecoder().decode(contents)).map(
++                ({wallTimeSecs}) => wallTimeSecs);
++            expect(times).withContext('History times').toEqual([
++                '2024-06-01T09:00:00Z',
++                '2024-06-01T09:20:00Z',
++                '2024-06-01T11:20:00Z',
++                '2024-06-01T11:30:00Z',
++            ].map(TestHarness.timeStrToSecs));
++        });
++
++        harness.run();
++    });
++
++    it('reaches the parental controls limit on time while waiting for the daemon', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // This causes usage to be recorded just before the limit is reached, but
++        // there’s never a reply.
++        harness.addTimerChildHangingEvent('2024-06-01T10:29:50Z');
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T10:29:58Z');
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectProperties('2024-06-01T10:30:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('reaches the parental controls limit if the daemon hangs when it’s reached', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addTimerChildHangingEvent('2024-06-01T10:29:50Z');
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        // The daemon gets a moment to reply first.
++        harness.expectProperties('2024-06-01T10:30:04Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t extend the parental controls limit if the daemon is slow', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The daemon replies after the limit has been reached, but doesn’t know
++        // about the usage since 10:29:58 at that point.
++        harness.addTimerChildRecordDelayEvent('2024-06-01T10:29:50Z', 10);
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T10:29:58Z');
++        for (const time of ['10:30:01', '10:30:07', '10:30:09', '10:30:15']) {
++            harness.expectProperties(`2024-06-01T${time}Z`, timeLimitsManager, {
++                'state': TimeLimitsState.LIMIT_REACHED,
++                'shouldLockSession': true,
++            });
++        }
++
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t retry too often if the daemon fails when the parental controls limit is reset', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++        harness.setEstimatedTimesCallback((nowSecs, recordedUsage) => {
++            // The next day starts at midnight, with a new allowance
++            const midnightSecs = TestHarness.timeStrToSecs('2024-06-02T00:00:00Z');
++            if (nowSecs >= midnightSecs)
++                return [false, 0, nowSecs + 90 * 60, midnightSecs + 24 * 60 * 60, 0];
++
++            return createMockTimerDaemon(90 * 60, '2024-06-01T19:00:00Z',
++                '2024-06-02T00:00:00Z')(nowSecs, recordedUsage);
++        });
++        let callsBefore = 0;
++
++        harness.expectState('2024-06-01T10:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++        harness.addLoginUserStateChangeEvent('2024-06-01T10:40:00Z', 'active', true);
++
++        harness.addTimerChildFailingEvent('2024-06-01T23:59:50Z', true);
++        harness.addAssertionEvent('2024-06-01T23:59:59Z', () => {
++            callsBefore = harness.estimateCalls;
++        });
++        harness.addAssertionEvent('2024-06-02T00:00:29Z', () => {
++            expect(harness.estimateCalls - callsBefore)
++                .withContext('Calls to GetEstimatedTimes() before the first retry')
++                .toEqual(1);
++        });
++        harness.addAssertionEvent('2024-06-02T00:01:01Z', () => {
++            expect(harness.estimateCalls - callsBefore)
++                .withContext('Calls to GetEstimatedTimes() after two retries')
++                .toEqual(3);
++        });
++        harness.expectState('2024-06-02T00:01:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        // The limit is reset by the next retry.
++        harness.addTimerChildFailingEvent('2024-06-02T00:01:10Z', false);
++        harness.expectState('2024-06-02T00:01:31Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++
++        harness.shutdownManager('2024-06-02T00:10:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t record usage in response to its own changes', () => {
++        const harness = createParentalControlsHarness();
++        const timeLimitsManager = harness.createTimeLimitsManager();
++        let callsBefore = 0;
++
++        // Recording takes long enough for there to be new usage afterwards.
++        harness.addTimerChildRecordDelayEvent('2024-06-01T09:10:00Z', 2);
++        harness.addAssertionEvent('2024-06-01T09:10:59Z', () => {
++            callsBefore = harness.recordUsageCalls;
++        });
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T09:11:00Z');
++        harness.addAssertionEvent('2024-06-01T09:12:00Z', () => {
++            expect(harness.recordUsageCalls - callsBefore)
++                .withContext('Calls to RecordUsage()')
++                .toEqual(1);
++        });
++
++        harness.shutdownManager('2024-06-01T09:14:00Z', timeLimitsManager);
++
++        harness.run();
++    });
+ });
+-- 
+2.56.1
+

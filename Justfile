@@ -472,14 +472,14 @@ test-gnome-screen-time-recovery source:
     tmp=$(mktemp)
     trap 'rm -f "$tmp"' EXIT
     cp {{ quote(source) }} "$tmp"
-    patch --batch --forward --fuzz=0 "$tmp" build_files/gnome-screen-time-recovery.patch
-    gjs -m build_files/test-gnome-screen-time-recovery.mjs "$tmp"
+    bash build_files/apply-gnome-screen-time-patches.sh "$tmp"
+    gjs -m build_files/test-gnome-screen-time.mjs "$tmp"
 
 test-extension:
     #!/usr/bin/env bash
     set -eoux pipefail
     # Unit tests for the kid-screen-time extension logic (plain Node)
-    node --test tests/kidLimitsCore.test.js tests/timeLimitsWorkaround.test.js
+    node --test tests/kidLimitsCore.test.js
 
     # Translations: every source in POTFILES.in must exist, po/de.po must cover
     # every msgid in the pot file, and the compiled catalog must exist

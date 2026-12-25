@@ -7,14 +7,6 @@
 // same file the kid-limits helper applies to AccountsService. The extension
 // has no D-Bus calls of its own.
 //
-// The one exception to being display-only is a narrowly scoped workaround for
-// GNOME Shell issue #9544: TimeLimitsManager caches an absolute
-// currentSessionEnd and does not refresh it on resume, so it can lock with
-// time still remaining. The same stale estimate can expire while the machine
-// is idle but awake. The workaround refreshes the estimate on activation and
-// before enforcing an expired prediction while idle. It runs on the lock
-// screen; the indicator and extra warnings do not.
-//
 // Warnings at 15 and 5 minutes left are added on top of GNOME's own 60 s
 // warning. If the shell breaks this extension, GNOME disables it and the kid
 // loses the display; the limits themselves still apply.
@@ -36,7 +28,6 @@ import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import * as MessageTray from "resource:///org/gnome/shell/ui/messageTray.js";
 
 import * as Core from "./kidLimitsCore.js";
-import { installTimeLimitsWorkaround } from "./timeLimitsWorkaround.js";
 
 const STATE_FILE = "/var/lib/kid-limits/state.json";
 
@@ -115,13 +106,11 @@ export default class KidScreenTimeExtension extends Extension {
     this._tickId = 0;
     this._menuOpenId = 0;
     this._indicator = null;
-    this._restoreTimeLimits = null;
     this._file = Gio.File.new_for_path(STATE_FILE);
     this._notifier = new ScreenTimeNotifier();
 
     const manager = Main.timeLimitsManager;
     if (manager) {
-      this._restoreTimeLimits = installTimeLimitsWorkaround(manager);
       this._limitTimeId = manager.connect("notify::daily-limit-time", () =>
         this._updateCountdown(),
       );
@@ -190,8 +179,6 @@ export default class KidScreenTimeExtension extends Extension {
       Main.sessionMode.disconnect(this._sessionModeId);
       this._sessionModeId = 0;
     }
-    this._restoreTimeLimits?.();
-    this._restoreTimeLimits = null;
 
     const manager = Main.timeLimitsManager;
     if (manager) {
@@ -221,13 +208,15 @@ export default class KidScreenTimeExtension extends Extension {
 
     this._indicator.visible = true;
 
-    const dueTime = manager.dailyLimitTime;
-    // 0 means the child is idle or limits are inactive; undefined means
-    // estimated times have not been fetched yet. Keep the last displayed
-    // value instead of overwriting with "Locked" or NaN.
-    if (!Number.isFinite(dueTime) || dueTime === 0) return;
+    let remaining = 0;
+    if (!manager.shouldLockSession) {
+      const dueTime = manager.dailyLimitTime;
+      // Keep the last label while idle or waiting for the first estimate.
+      if (!Number.isFinite(dueTime) || dueTime === 0) return;
 
-    const remaining = Math.max(dueTime - manager.getCurrentTime(), 0);
+      // An expired estimate is not a lock while Shell rechecks the limit.
+      remaining = Math.max(dueTime - manager.getCurrentTime(), 1);
+    }
     this._indicator.setCountdown(Core.formatRemaining(remaining, _, ngettext));
     this._notifier.update(remaining);
   }

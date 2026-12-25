@@ -5,39 +5,9 @@
 export const DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
 export const MINUTE_SECONDS = 60;
-// GNOME Shell uses these values in its session history file.
-export const USER_STATE_INACTIVE = 0;
-export const USER_STATE_ACTIVE = 1;
 const MINUTES_PER_DAY = 24 * 60;
 const MAX_EXTRA_MINUTES = 12 * 60;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-/**
- * Decide whether stale screen-time estimates must be refreshed before an
- * INACTIVE -> ACTIVE transition.
- *
- * GNOME Shell caches an absolute currentSessionEnd from malcontent-timerd and
- * does not refresh it on resume. Without a refresh, resume compares the
- * advanced wall clock against the stale end time and can lock the session
- * with time remaining (GNOME Shell issue #9544).
- *
- * @param {object} state - current states to evaluate
- * @param {boolean} state.parentalControlsEnabled - whether session limits are on
- * @param {number} state.currentUserState - manager's current user state
- * @param {number} state.newUserState - logind-derived user state
- * @returns {boolean} true if estimates must be refreshed first
- */
-export function shouldRefreshEstimatesOnActivation({
-  parentalControlsEnabled,
-  currentUserState,
-  newUserState,
-}) {
-  return (
-    parentalControlsEnabled === true &&
-    currentUserState === USER_STATE_INACTIVE &&
-    newUserState === USER_STATE_ACTIVE
-  );
-}
 
 /**
  * Check that `object` has exactly the given keys.

@@ -1,0 +1,645 @@
+From 852577e2dadf87f70aa91e5a17ca1d0f0405d0a5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Dan=20=C4=8Cerm=C3=A1k?= <dan.cermak@posteo.net>
+Date: Wed, 23 Dec 2026 22:20:00 +0000
+Subject: [PATCH 2/3] timeLimitsManager: Avoid counting downtime after
+ interrupted sessions
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When loading history, discard a trailing ACTIVE transition: it belongs to an interrupted session, and pairing it with a later INACTIVE transition would charge the reboot or crash downtime as usage.
+
+Also record active usage to the parental controls timer daemon at least every five minutes, so an interruption loses at most that much of it. If the daemon is still busy with an earlier request, at least store the usage locally, so that this doesn’t depend on the daemon replying.
+
+This doesn’t correct downtime which has already been recorded to the daemon, as there’s no way to remove usage from it.
+---
+ js/misc/timeLimitsManager.js    |  49 ++++--
+ tests/unit/timeLimitsManager.js | 287 +++++++++++++++++++++++++++++++-
+ 2 files changed, 315 insertions(+), 21 deletions(-)
+
+diff --git a/js/misc/timeLimitsManager.js b/js/misc/timeLimitsManager.js
+index 07cb61c7e..fa0cd08a1 100644
+--- a/js/misc/timeLimitsManager.js
++++ b/js/misc/timeLimitsManager.js
+@@ -46,6 +46,7 @@ const PARENTAL_CONTROLS_LIMIT_UPCOMING_NOTIFICATION_TIME_SECONDS = 60; // notify
+ const UNRECORDED_USAGE_THRESHOLD_SECONDS = 4 * 7 * 24 * 60 * 60; // maximum time usage is kept if it can’t be recorded to the parental controls daemon, which doesn’t keep it for longer either
+ const SYNC_WAIT_TIME_SECONDS = 2; // maximum time to delay shutdown, suspend or reaching the limit for the parental controls daemon; the system only waits for 5s
+ const SYNC_RETRY_TIME_SECONDS = 30; // time before retrying after failing to talk to the parental controls daemon
++const MAX_CHECKPOINT_INTERVAL_SECONDS = 5 * 60; // maximum time the user can be active without recording usage to the parental controls daemon
+ const GRAYSCALE_FADE_TIME_SECONDS = 3;
+ const GRAYSCALE_SATURATION = 1.0;  // saturation ([0.0, 1.0]) when grayscale mode is activated, 1.0 means full desaturation
+ 
+@@ -920,6 +921,13 @@ export const TimeLimitsManager = GObject.registerClass({
+      *
+      * The use of wall/real time in the file means its contents become invalid
+      * if the system real time clock changes (relative to the monotonic clock).
++     *
++     * If the last transition is to `UserState.ACTIVE`, the shell which wrote it
++     * was interrupted (by a crash or power loss, for example) and it’s unknown
++     * when the user stopped being active. Such a transition is ignored, as
++     * otherwise all the time since then would be counted as usage. The parental
++     * controls timer daemon already knows about most of that usage, because it’s
++     * recorded at least every `MAX_CHECKPOINT_INTERVAL_SECONDS`.
+      */
+     async _loadTransitions() {
+         const file = this._historyFile;
+@@ -943,7 +951,7 @@ export const TimeLimitsManager = GObject.registerClass({
+         const validStates = Object.values(UserState);
+         let previousWallTimeSecs = 0;
+ 
+-        this.freeze_notify();
++        const transitions = [];
+ 
+         for (let i = 0; i < history.length; i++) {
+             const entry = history[i];
+@@ -958,26 +966,33 @@ export const TimeLimitsManager = GObject.registerClass({
+                 entry['oldState'] === entry['newState'] ||
+                 typeof entry['wallTimeSecs'] !== 'number' ||
+                 !Number.isSafeInteger(entry['wallTimeSecs']) ||
+-                entry['wallTimeSecs'] < previousWallTimeSecs) {
+-                this.thaw_notify();
++                entry['wallTimeSecs'] < previousWallTimeSecs)
+                 throw new Error(`Malformed entry (index ${i}) in ${file.get_path()}`);
+-            }
+ 
+             // Skip entries older than the threshold, but always keep at least one.
+             if (!this._filterOldTransition(entry, i, history, nowSecs))
+                 continue;
+ 
+-            this._addTransition(
+-                entry['oldState'],
+-                entry['newState'],
+-                entry['wallTimeSecs'], {
+-                    recalculateState: i === history.length - 1,
+-                    debugLog: false,
+-                });
++            transitions.push(entry);
+             previousWallTimeSecs = entry['wallTimeSecs'];
+         }
+ 
+-        console.debug(`TimeLimitsManager: Loaded ${history.length} transitions from history`);
++        // Drop the start of an interrupted period of activity. This has to be
++        // done after filtering, as that might have dropped the end of the period
++        // if the clock was moved backwards.
++        while (transitions.at(-1)?.['newState'] === UserState.ACTIVE)
++            transitions.pop();
++
++        this.freeze_notify();
++
++        transitions.forEach(({oldState, newState, wallTimeSecs}, i) => {
++            this._addTransition(oldState, newState, wallTimeSecs, {
++                recalculateState: i === transitions.length - 1,
++                debugLog: false,
++            });
++        });
++
++        console.debug(`TimeLimitsManager: Loaded ${transitions.length} transitions from history`);
+ 
+         this.thaw_notify();
+     }
+@@ -1214,7 +1229,9 @@ export const TimeLimitsManager = GObject.registerClass({
+         // Update TimeLimitsState, and work out when it needs to be looked at
+         // again. When the user is inactive, there's no point scheduling anything
+         // until they become active again, unless they are waiting for a limit to
+-        // be reset.
++        // be reset. With parental controls, each wakeup also records the usage
++        // so far, so do that regularly to not lose much of it if the shell is
++        // interrupted.
+         let wakeupSecs = null;
+ 
+         if (this._period.limited) {
+@@ -1230,8 +1247,10 @@ export const TimeLimitsManager = GObject.registerClass({
+                 wakeupSecs = estimate?.nextSessionStartSecs ?? null;
+             } else {
+                 newState = TimeLimitsState.ACTIVE;
+-                if (active)
+-                    wakeupSecs = estimate?.sessionEndSecs ?? null;
++                if (active) {
++                    wakeupSecs = Math.min(estimate?.sessionEndSecs ?? Infinity,
++                        nowSecs + MAX_CHECKPOINT_INTERVAL_SECONDS);
++                }
+             }
+ 
+             // If something is due already, that’s what is being retried, so don’t
+diff --git a/tests/unit/timeLimitsManager.js b/tests/unit/timeLimitsManager.js
+index a6b240c10..28bfd33c5 100644
+--- a/tests/unit/timeLimitsManager.js
++++ b/tests/unit/timeLimitsManager.js
+@@ -720,6 +720,36 @@ class TestHarness {
+         });
+     }
+ 
++    /**
++     * Add usage to the mock timer daemon which was recorded by a previous
++     * instance of the shell.
++     *
++     * @param {string} startStr Start date/time in ISO 8601 format.
++     * @param {string} endStr End date/time in ISO 8601 format.
++     */
++    addPreviouslyRecordedUsage(startStr, endStr) {
++        this._recordedUsage.push([
++            TestHarness.timeStrToSecs(startStr),
++            TestHarness.timeStrToSecs(endStr),
++        ]);
++    }
++
++    /**
++     * Add an assertion event which checks that the latest usage known to the
++     * mock timer daemon ends at most `maxAgeSecs` before date/time `timeStr`.
++     *
++     * @param {string} timeStr Date/Time to check at, in ISO 8601 format.
++     * @param {number} maxAgeSecs Maximum age of the latest usage, in seconds.
++     */
++    expectRecentlyRecordedUsage(timeStr, maxAgeSecs) {
++        return this.addAssertionEvent(timeStr, () => {
++            const latestEndSecs = Math.max(...this._recordedUsage.map(([, endSecs]) => endSecs));
++            expect(this._currentTimeSecs - latestEndSecs)
++                .withContext(`${timeStr} age of latest recorded usage`)
++                .toBeLessThan(maxAgeSecs + 1);
++        });
++    }
++
+     /**
+      * Delay the replies to `GetEstimatedTimesAsync()` from date/time `timeStr`.
+      * The replies are still calculated at the time of the call.
+@@ -2262,25 +2292,25 @@ describe('Time limits manager', () => {
+         harness.run();
+     });
+ 
+-    function createParentalControlsHarness(startStr = '2024-06-01T09:00:00Z') {
++    function createParentalControlsHarness(historyFileContents = null) {
+         const harness = new TestHarness({
+             'org.gnome.desktop.screen-time-limits': {
+                 'history-enabled': false,
+                 'daily-limit-enabled': false,
+                 'daily-limit-seconds': 4 * 60 * 60,
+             },
+-        }, null, true);
++        }, historyFileContents, true);
+         harness.setEstimatedTimesCallback(createMockTimerDaemon(
+             90 * 60,
+             '2024-06-01T19:00:00Z',
+             '2024-06-02T01:00:00Z'
+         ));
+-        harness.initializeMockClock(startStr);
+         return harness;
+     }
+ 
+     it('doesn’t extend the parental controls limit on unrelated estimate changes', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // The usage since 09:00 has not been recorded yet at this point.
+@@ -2307,6 +2337,7 @@ describe('Time limits manager', () => {
+ 
+     it('retries if the parental controls daemon fails when resuming', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         harness.addSleepAndResumeEvent('2024-06-01T09:10:00Z', 2 * 60 * 60);
+@@ -2333,6 +2364,7 @@ describe('Time limits manager', () => {
+ 
+     it('enforces the parental controls limit if the daemon fails when it’s reached', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         harness.addTimerChildFailingEvent('2024-06-01T10:00:00Z', true);
+@@ -2351,6 +2383,7 @@ describe('Time limits manager', () => {
+ 
+     it('updates the parental controls estimate if the clock changes', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // Jump forwards by 2h after 30min of usage, past the old estimate.
+@@ -2370,6 +2403,7 @@ describe('Time limits manager', () => {
+ 
+     it('resets the parental controls limit while the user is inactive', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+         harness.setEstimatedTimesCallback((nowSecs, recordedUsage) => {
+             // The next day starts at midnight, with a new allowance
+@@ -2445,6 +2479,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t treat an outdated reply as having reached the parental controls limit', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // Become inactive with 1s remaining. The replies arrive after the time
+@@ -2464,6 +2499,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t reach the limit while inactive if the parental controls daemon fails', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         harness.addLoginUserStateChangeEvent('2024-06-01T10:20:00Z', 'active', true);
+@@ -2478,6 +2514,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t count usage before the user’s state is known', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         harness.setLoginUserDelay(7);
+         harness.setInitialIdleHint(true);
+         const timeLimitsManager = harness.createTimeLimitsManager();
+@@ -2498,6 +2535,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t count usage twice if the clock changes before it’s acknowledged', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // The usage gets recorded at 09:01, but the reply is only received
+@@ -2519,6 +2557,7 @@ describe('Time limits manager', () => {
+ 
+     it('keeps recording usage after the clock was moved backwards', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // Nothing since 09:00 has been recorded when the clock changes, and the
+@@ -2589,6 +2628,7 @@ describe('Time limits manager', () => {
+ 
+     it('locks when resuming during bedtime even if usage can’t be recorded', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         harness.addTimerChildRecordFailingEvent('2024-06-01T09:10:00Z', true);
+@@ -2613,6 +2653,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t extend the parental controls limit if usage can’t be recorded', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // From then on the daemon thinks that nothing gets used any more.
+@@ -2632,6 +2673,7 @@ describe('Time limits manager', () => {
+ 
+     it('keeps usage which is partly in the future after the clock was moved backwards', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // The user stops being active right after the clock change, so they’re
+@@ -2654,6 +2696,7 @@ describe('Time limits manager', () => {
+ 
+     it('records usage after a restart if that failed on shutdown', () => {
+         const firstHarness = createParentalControlsHarness();
++        firstHarness.initializeMockClock('2024-06-01T09:00:00Z');
+         const firstManager = firstHarness.createTimeLimitsManager();
+         let unrecordedUsage = null;
+ 
+@@ -2667,7 +2710,8 @@ describe('Time limits manager', () => {
+         });
+         firstHarness.run();
+ 
+-        const secondHarness = createParentalControlsHarness('2024-06-01T14:00:00Z');
++        const secondHarness = createParentalControlsHarness();
++        secondHarness.initializeMockClock('2024-06-01T14:00:00Z');
+         secondHarness.unrecordedUsageFileContents = unrecordedUsage ?? '';
+         const secondManager = secondHarness.createTimeLimitsManager();
+ 
+@@ -2692,6 +2736,7 @@ describe('Time limits manager', () => {
+     ['not json', '{}', '[null]', '[{"startSecs": 2, "endSecs": 1}]', '[{"startSecs": "1", "endSecs": 2}]'].forEach((contents, idx) => {
+         it(`ignores an invalid unrecorded usage file (test case ${idx + 1})`, () => {
+             const harness = createParentalControlsHarness();
++            harness.initializeMockClock('2024-06-01T09:00:00Z');
+             harness.unrecordedUsageFileContents = contents;
+             const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+@@ -2705,6 +2750,7 @@ describe('Time limits manager', () => {
+ 
+     it('records usage from the future once the clock catches up while the user is inactive', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // Move the clock backwards by 5min, and go idle before it catches up.
+@@ -2737,6 +2783,7 @@ describe('Time limits manager', () => {
+ 
+     it('records usage after a crash if the parental controls daemon was failing', () => {
+         const firstHarness = createParentalControlsHarness();
++        firstHarness.initializeMockClock('2024-06-01T09:00:00Z');
+         const firstManager = firstHarness.createTimeLimitsManager();
+         let unrecordedUsage = null;
+ 
+@@ -2756,7 +2803,8 @@ describe('Time limits manager', () => {
+         firstHarness.shutdownManager('2024-06-01T09:26:00Z', firstManager);
+         firstHarness.run();
+ 
+-        const secondHarness = createParentalControlsHarness('2024-06-01T14:00:00Z');
++        const secondHarness = createParentalControlsHarness();
++        secondHarness.initializeMockClock('2024-06-01T14:00:00Z');
+         secondHarness.unrecordedUsageFileContents = unrecordedUsage;
+         const secondManager = secondHarness.createTimeLimitsManager();
+ 
+@@ -2769,6 +2817,7 @@ describe('Time limits manager', () => {
+ 
+     it('records usage after a crash while waiting for the parental controls daemon', () => {
+         const firstHarness = createParentalControlsHarness();
++        firstHarness.initializeMockClock('2024-06-01T09:00:00Z');
+         const firstManager = firstHarness.createTimeLimitsManager();
+         let unrecordedUsage = null;
+ 
+@@ -2781,7 +2830,8 @@ describe('Time limits manager', () => {
+         firstHarness.shutdownManager('2024-06-01T09:04:40Z', firstManager);
+         firstHarness.run();
+ 
+-        const secondHarness = createParentalControlsHarness('2024-06-01T14:00:00Z');
++        const secondHarness = createParentalControlsHarness();
++        secondHarness.initializeMockClock('2024-06-01T14:00:00Z');
+         secondHarness.unrecordedUsageFileContents = unrecordedUsage ?? '';
+         const secondManager = secondHarness.createTimeLimitsManager();
+ 
+@@ -2794,6 +2844,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t block shutdown if the parental controls daemon hangs', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+         let finished = false;
+ 
+@@ -2811,6 +2862,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t block suspending if the parental controls daemon hangs', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         harness.addTimerChildHangingEvent('2024-06-01T09:10:00Z');
+@@ -2842,6 +2894,7 @@ describe('Time limits manager', () => {
+ 
+     it('reaches the parental controls limit on time while waiting for the daemon', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // This causes usage to be recorded just before the limit is reached, but
+@@ -2861,6 +2914,7 @@ describe('Time limits manager', () => {
+ 
+     it('reaches the parental controls limit if the daemon hangs when it’s reached', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         harness.addTimerChildHangingEvent('2024-06-01T10:29:50Z');
+@@ -2878,6 +2932,7 @@ describe('Time limits manager', () => {
+ 
+     it('doesn’t extend the parental controls limit if the daemon is slow', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+ 
+         // The daemon replies after the limit has been reached, but doesn’t know
+@@ -2896,8 +2951,28 @@ describe('Time limits manager', () => {
+         harness.run();
+     });
+ 
++    it('reaches the parental controls limit on time if a regular checkpoint hangs', () => {
++        const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The next checkpoint is 5min after this, 2s before the limit.
++        harness.addUnrelatedEstimatedTimesChangedEvent('2024-06-01T10:24:58Z');
++        harness.addTimerChildHangingEvent('2024-06-01T10:29:50Z');
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectProperties('2024-06-01T10:30:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.LIMIT_REACHED,
++            'shouldLockSession': true,
++        });
++
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
+     it('doesn’t retry too often if the daemon fails when the parental controls limit is reset', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+         harness.setEstimatedTimesCallback((nowSecs, recordedUsage) => {
+             // The next day starts at midnight, with a new allowance
+@@ -2938,8 +3013,60 @@ describe('Time limits manager', () => {
+         harness.run();
+     });
+ 
++    it('regularly stores usage while waiting for the parental controls daemon', () => {
++        const firstHarness = createParentalControlsHarness();
++        firstHarness.initializeMockClock('2024-06-01T09:00:00Z');
++        const firstManager = firstHarness.createTimeLimitsManager();
++        let unrecordedUsage = null;
++
++        // There’s never a reply for the first checkpoint.
++        firstHarness.addTimerChildHangingEvent('2024-06-01T09:04:00Z');
++        firstHarness.addAssertionEvent('2024-06-01T09:15:10Z', () => {
++            unrecordedUsage = firstHarness.unrecordedUsageFileContents;
++        });
++        firstHarness.shutdownManager('2024-06-01T09:16:00Z', firstManager);
++        firstHarness.run();
++
++        const secondHarness = createParentalControlsHarness();
++        secondHarness.initializeMockClock('2024-06-01T14:00:00Z');
++        secondHarness.unrecordedUsageFileContents = unrecordedUsage ?? '';
++        const secondManager = secondHarness.createTimeLimitsManager();
++
++        secondHarness.expectAllUsage('2024-06-01T14:00:01Z', [
++            ['2024-06-01T09:00:00Z', '2024-06-01T09:15:00Z'],
++        ]);
++        secondHarness.shutdownManager('2024-06-01T14:10:00Z', secondManager);
++        secondHarness.run();
++    });
++
++    it('doesn’t extend the parental controls limit after storing usage while waiting', () => {
++        const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The reply for the checkpoint at 10:05 arrives just after more usage
++        // has been stored, which the daemon doesn’t know about.
++        harness.addTimerChildRecordDelayEvent('2024-06-01T10:04:00Z', 30);
++        harness.addTimerChildRecordDelayEvent('2024-06-01T10:05:01Z', 0);
++        harness.expectProperties('2024-06-01T10:05:31Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T10:30:00Z'),
++        });
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T10:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        // In the end, all of it is recorded.
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++        harness.expectAllUsage('2024-06-01T10:35:02Z', [
++            ['2024-06-01T09:00:00Z', '2024-06-01T10:35:00Z'],
++        ]);
++
++        harness.run();
++    });
++
+     it('doesn’t record usage in response to its own changes', () => {
+         const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
+         const timeLimitsManager = harness.createTimeLimitsManager();
+         let callsBefore = 0;
+ 
+@@ -2959,4 +3086,152 @@ describe('Time limits manager', () => {
+ 
+         harness.run();
+     });
++
++    it('stores the history and usage on shutdown even if the parental controls daemon hangs', () => {
++        const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addTimerChildHangingEvent('2024-06-01T09:40:00Z');
++        harness.shutdownManager('2024-06-01T09:40:10Z', timeLimitsManager);
++
++        harness.addAssertionEvent('2024-06-01T09:40:20Z', () => {
++            const [, contents] = harness.mockHistoryFile.load_contents(null);
++            expect(JSON.parse(new TextDecoder().decode(contents)))
++                .withContext('History file contents')
++                .toEqual([
++                    {
++                        'oldState': UserState.INACTIVE,
++                        'newState': UserState.ACTIVE,
++                        'wallTimeSecs': TestHarness.timeStrToSecs('2024-06-01T09:00:00Z'),
++                    },
++                    {
++                        'oldState': UserState.ACTIVE,
++                        'newState': UserState.INACTIVE,
++                        'wallTimeSecs': TestHarness.timeStrToSecs('2024-06-01T09:40:10Z'),
++                    },
++                ]);
++            expect(JSON.parse(harness.unrecordedUsageFileContents))
++                .withContext('Unrecorded usage file contents')
++                .toEqual([{
++                    startSecs: TestHarness.timeStrToSecs('2024-06-01T09:35:00Z'),
++                    endSecs: TestHarness.timeStrToSecs('2024-06-01T09:40:10Z'),
++                }]);
++        });
++
++        harness.run();
++    });
++
++    const interruptedHistory = JSON.stringify([
++        {
++            'oldState': UserState.INACTIVE,
++            'newState': UserState.ACTIVE,
++            'wallTimeSecs': TestHarness.timeStrToSecs('2024-06-01T07:30:00Z'),
++        },
++        {
++            'oldState': UserState.ACTIVE,
++            'newState': UserState.INACTIVE,
++            'wallTimeSecs': TestHarness.timeStrToSecs('2024-06-01T07:40:00Z'),
++        },
++        {
++            'oldState': UserState.INACTIVE,
++            'newState': UserState.ACTIVE,
++            'wallTimeSecs': TestHarness.timeStrToSecs('2024-06-01T09:00:00Z'),
++        },
++    ]);
++
++    it('doesn’t count downtime after an interrupted session with parental controls', () => {
++        const harness = createParentalControlsHarness(interruptedHistory);
++        harness.addPreviouslyRecordedUsage('2024-06-01T07:30:00Z', '2024-06-01T07:40:00Z');
++        harness.addPreviouslyRecordedUsage('2024-06-01T09:00:00Z', '2024-06-01T09:30:00Z');
++        harness.initializeMockClock('2024-06-01T14:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The 40min the daemon knows about still count, but nothing after that.
++        harness.expectProperties('2024-06-01T14:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T14:50:00Z'),
++        });
++
++        // Neither when the current period of activity ends.
++        harness.addLoginUserStateChangeEvent('2024-06-01T14:10:00Z', 'active', true);
++        harness.addLoginUserStateChangeEvent('2024-06-01T14:20:00Z', 'active', false);
++        harness.expectState('2024-06-01T14:59:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T15:00:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        harness.shutdownManager('2024-06-01T15:10:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t count downtime after an interrupted session', () => {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': true,
++                'daily-limit-enabled': true,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        }, interruptedHistory);
++        harness.initializeMockClock('2024-06-01T14:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // 10min were used before the session which was interrupted.
++        harness.expectProperties('2024-06-01T14:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T17:50:00Z'),
++        });
++
++        harness.shutdownManager('2024-06-01T14:10:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('regularly records usage to the parental controls daemon', () => {
++        const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        for (const time of ['09:06', '09:33', '10:04', '10:29'])
++            harness.expectRecentlyRecordedUsage(`2024-06-01T${time}:00Z`, 5 * 60);
++
++        // This must not affect the limit.
++        harness.expectState('2024-06-01T10:29:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T10:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        harness.shutdownManager('2024-06-01T10:35:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('ignores the start of a period which ends in the future', () => {
++        // As if the clock was moved backwards while the shell wasn’t running
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': true,
++                'daily-limit-enabled': true,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        }, JSON.stringify([
++            {
++                'oldState': UserState.INACTIVE,
++                'newState': UserState.ACTIVE,
++                'wallTimeSecs': TestHarness.timeStrToSecs('2024-06-01T10:00:00Z'),
++            },
++            {
++                'oldState': UserState.ACTIVE,
++                'newState': UserState.INACTIVE,
++                'wallTimeSecs': TestHarness.timeStrToSecs('2024-06-01T11:00:00Z'),
++            },
++        ]));
++        harness.initializeMockClock('2024-06-01T10:10:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.expectProperties('2024-06-01T10:10:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T14:10:00Z'),
++        });
++        harness.shutdownManager('2024-06-01T10:20:00Z', timeLimitsManager);
++
++        harness.run();
++    });
+ });
+-- 
+2.56.1
+

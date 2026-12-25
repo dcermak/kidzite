@@ -1,0 +1,382 @@
+From 7e8e3bd31df9e9b68d364e64747d3b3f094e3cff Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Dan=20=C4=8Cerm=C3=A1k?= <dan.cermak@posteo.net>
+Date: Wed, 23 Dec 2026 22:20:02 +0000
+Subject: [PATCH 3/3] timeLimitsManager: Exclude screen shield time from usage
+
+Watch the screen shield active-changed and locked-changed signals in addition to logind properties, and treat a shown shield as inactive. IdleHint can become false on input while the lock screen is visible, which previously caused locked time to be counted as usage.
+
+Check the shield state during startup as well, so a session that is already locked is not counted as active.
+---
+ js/misc/timeLimitsManager.js    |  47 ++++++--
+ tests/unit/timeLimitsManager.js | 198 +++++++++++++++++++++++++++++++-
+ 2 files changed, 230 insertions(+), 15 deletions(-)
+
+diff --git a/js/misc/timeLimitsManager.js b/js/misc/timeLimitsManager.js
+index fa0cd08a1..d6e0110f0 100644
+--- a/js/misc/timeLimitsManager.js
++++ b/js/misc/timeLimitsManager.js
+@@ -110,8 +110,8 @@ function userStateToString(userState) {
+  *
+  * For wellbeing daily time limit, the way in which the manager tracks the
+  * active/inactive time is based off the total time the user account has spent
+- * logged in to at least one active session, not idle (and not locked, but
+- * that’s a subset of idle time), and not suspended.
++ * logged in to at least one active session, not idle, not locked, and not
++ * suspended.
+  * This corresponds to the `active` state from sd_uid_get_state()
+  * (https://www.freedesktop.org/software/systemd/man/latest/sd_uid_get_state.html),
+  * plus `IdleHint` from
+@@ -119,7 +119,10 @@ function userStateToString(userState) {
+  * plus `PreparingForSleep` from
+  *.https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html#The%20Manager%20Object.
+  * ‘Inactive’ time corresponds to all the other states from sd_uid_get_state(),
+- * or if `IdleHint` is true or if `PreparingForSleep` is true.
++ * or if `IdleHint` is true or if `PreparingForSleep` is true, or if the screen
++ * shield is shown. The latter has to be checked separately, because `IdleHint`
++ * becomes false on any input while the screen is locked, and might then stay
++ * like that indefinitely.
+  *
+  * All times within the class are handled in terms of wall/real clock time,
+  * rather than monotonic time. This is because it’s necessary to continue
+@@ -154,7 +157,7 @@ export const TimeLimitsManager = GObject.registerClass({
+         'daily-limit-reached': {},
+     },
+ }, class TimeLimitsManager extends GObject.Object {
+-    constructor(historyFile, clock, loginManagerFactory, loginUserFactory, settingsFactory, parentalControlsManagerFactory, timerChildProxyFactory, unrecordedUsageFile) {
++    constructor(historyFile, clock, loginManagerFactory, loginUserFactory, settingsFactory, parentalControlsManagerFactory, timerChildProxyFactory, unrecordedUsageFile, screenShieldFactory) {
+         super();
+ 
+         // Allow these few bits of global state to be overridden for unit testing
+@@ -188,6 +191,11 @@ export const TimeLimitsManager = GObject.registerClass({
+             },
+         };
+ 
++        // This returns null if locking the screen is not supported.
++        this._screenShieldFactory = screenShieldFactory ?? {
++            new: () => Main.screenShield,
++        };
++
+         this._parentalControlsManagerFactory = parentalControlsManagerFactory ?? {
+             new: ParentalControlsManager.getDefault,
+         };
+@@ -264,6 +272,7 @@ export const TimeLimitsManager = GObject.registerClass({
+         this._loginManager = null;
+         this._inhibitor = null;
+         this._loginUser = null;
++        this._screenShield = null;
+         this._lastStateChangeTimeSecs = 0;
+         this._wakeupId = 0;
+         this._timeChangeId = 0;
+@@ -686,14 +695,20 @@ export const TimeLimitsManager = GObject.registerClass({
+             },
+             this);
+ 
++        const updateUserState = () => this._updateUserState().catch(
++            e => console.warn(`Failed to update user state: ${e.message}`));
++
+         this._loginUser = await this._loginUserFactory.newAsync();
+-        this._loginUser.connectObject(
+-            'g-properties-changed',
+-            () => this._updateUserState().catch(
+-                e => console.warn(`Failed to update user state: ${e.message}`)),
++        this._loginUser.connectObject('g-properties-changed', updateUserState, this);
++
++        this._screenShield = this._screenShieldFactory.new();
++        this._screenShield?.connectObject(
++            'active-changed', updateUserState,
++            'locked-changed', updateUserState,
+             this);
++
+         // Add a transition to show the startup, unless the user is inactive.
+-        const userState = this._calculateUserStateFromLogind();
++        const userState = this._calculateUserState();
+         this._beginPeriod(userState);
+         if (userState !== this._userState)
+             this._addTransition(this._userState, userState, this.getCurrentTime());
+@@ -715,6 +730,9 @@ export const TimeLimitsManager = GObject.registerClass({
+         this._loginUser?.disconnectObject(this);
+         this._loginUser = null;
+ 
++        this._screenShield?.disconnectObject(this);
++        this._screenShield = null;
++
+         this._releaseInhibitor();
+ 
+         this._loginManager?.disconnectObject(this);
+@@ -853,16 +871,21 @@ export const TimeLimitsManager = GObject.registerClass({
+         this._clockOffsetSecs += offsetSecs;
+     }
+ 
+-    _calculateUserStateFromLogind() {
++    _calculateUserState() {
++        // Check whether the shield is active as well as locked, as it’s never
++        // locked for users without a password.
++        const isShielded = this._screenShield !== null &&
++            (this._screenShield.active || this._screenShield.locked);
+         const isActive = this._loginUser.State === 'active' &&
+             !this._loginUser.IdleHint &&
+-            !this._loginManager.preparingForSleep;
++            !this._loginManager.preparingForSleep &&
++            !isShielded;
+         return isActive ? UserState.ACTIVE : UserState.INACTIVE;
+     }
+ 
+     async _updateUserState() {
+         const oldState = this._userState;
+-        const newState = this._calculateUserStateFromLogind();
++        const newState = this._calculateUserState();
+ 
+         if (oldState === newState)
+             return;
+diff --git a/tests/unit/timeLimitsManager.js b/tests/unit/timeLimitsManager.js
+index 28bfd33c5..3b10d2c75 100644
+--- a/tests/unit/timeLimitsManager.js
++++ b/tests/unit/timeLimitsManager.js
+@@ -37,8 +37,8 @@ const {TimeLimitsState, UserState} = TimeLimitsManager;
+  * groups of mock functions which the `TimeLimitsManager` uses to interact with
+  * it: mock versions of GLib’s clock and timeout functions, a mock proxy of the
+  * logind `User` D-Bus object, a mock proxy around `Malcontent.Manager` object,
+- * a mock proxy of the malcontent-timerd `Child` D-Bus object, and a mock
+- * version of `Gio.Settings`.
++ * a mock proxy of the malcontent-timerd `Child` D-Bus object, a mock
++ * `ScreenShield`, and a mock version of `Gio.Settings`.
+  *
+  * The internal ordered queue of events is sorted by time (in real/wall clock
+  * seconds, i.e. UNIX timestamps). On each _tick(), the next event is shifted
+@@ -178,6 +178,40 @@ class TestHarness {
+             }
+         }
+ 
++        class MockScreenShield {
++            constructor() {
++                this.active = false;
++                this.locked = false;
++                this._callbacks = {};
++            }
++
++            connectObject(...args) {
++                args.pop();
++                for (let i = 0; i < args.length; i += 2) {
++                    if (this._callbacks[args[i]])
++                        fail(`Duplicate ${args[i]} connection`);
++                    this._callbacks[args[i]] = args[i + 1];
++                }
++            }
++
++            disconnectObject(unused) {
++                this._callbacks = {};
++            }
++
++            update(active, locked) {
++                // Same order as when unlocking
++                if (this.active !== active) {
++                    this.active = active;
++                    this._callbacks['active-changed']?.();
++                }
++                if (this.locked !== locked) {
++                    this.locked = locked;
++                    this._callbacks['locked-changed']?.();
++                }
++            }
++        }
++
++        this._mockScreenShield = new MockScreenShield();
+         this._mockLoginManager = new MockLoginManager();
+         this._mockLoginUser = new MockLoginUser();
+     }
+@@ -349,6 +383,20 @@ class TestHarness {
+         });
+     }
+ 
++    /**
++     * Add an event which changes the state of the screen shield at date/time
++     * `timeStr`. This doesn’t affect the state reported by logind.
++     *
++     * @param {string} timeStr Date/Time the event happens, in ISO 8601 format.
++     * @param {boolean} active Whether the shield is shown.
++     * @param {boolean} locked Whether authentication is needed to dismiss it.
++     */
++    addScreenShieldChangeEvent(timeStr, active, locked) {
++        return this.addAssertionEvent(timeStr, () => {
++            this._mockScreenShield.update(active, locked);
++        });
++    }
++
+     /**
+      * Add a parental controls manager session limits changed event to the event
+      * queue. This simulates the `session-limits-changed` signal of the
+@@ -598,7 +646,8 @@ class TestHarness {
+             this.mockSettingsFactory,
+             this.mockParentalControlsManagerFactory,
+             this.mockTimerChildProxyFactory,
+-            this._unrecordedUsageFile);
++            this._unrecordedUsageFile,
++            this.mockScreenShieldFactory);
+     }
+ 
+     /**
+@@ -645,6 +694,21 @@ class TestHarness {
+         };
+     }
+ 
++    /**
++     * Get a mock screen shield factory for use in the `TimeLimitsManager` under
++     * test. This is an object providing a constructor which returns a basic
++     * implementation of the state and signals of `ScreenShield`.
++     *
++     * This has an extra layer of indirection to match `mockSettingsFactory`.
++     */
++    get mockScreenShieldFactory() {
++        return {
++            new: () => {
++                return this._mockScreenShield;
++            },
++        };
++    }
++
+     /**
+      * Get a mock parental controls manager factory for use in the
+      * `TimeLimitsManager` under test. This is an object providing constructors
+@@ -806,6 +870,16 @@ class TestHarness {
+         this._currentUserIdleHint = idleHint;
+     }
+ 
++    /**
++     * Set the initial state of the screen shield.
++     *
++     * @param {boolean} active Whether the shield is shown.
++     * @param {boolean} locked Whether authentication is needed to dismiss it.
++     */
++    setInitialScreenShieldState(active, locked) {
++        this._mockScreenShield.update(active, locked);
++    }
++
+     /**
+      * Usage recorded to the mock timer daemon, as an array of start and end times.
+      */
+@@ -3234,4 +3308,122 @@ describe('Time limits manager', () => {
+ 
+         harness.run();
+     });
++
++    it('doesn’t count usage when locked but not idle with parental controls', () => {
++        const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // Lock the screen after 20min. gnome-session marks the session as idle,
++        // but input on the lock screen resets that.
++        harness.addScreenShieldChangeEvent('2024-06-01T09:20:00Z', true, true);
++        harness.addLoginUserStateChangeEvent('2024-06-01T09:20:01Z', 'active', true);
++        harness.addLoginUserStateChangeEvent('2024-06-01T09:20:30Z', 'active', false);
++
++        harness.expectProperties('2024-06-01T11:00:00Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': 0,
++            'shouldLockSession': false,
++        });
++
++        // After unlocking, 70min remain.
++        harness.addScreenShieldChangeEvent('2024-06-01T12:00:00Z', false, false);
++        harness.expectProperties('2024-06-01T12:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T13:10:00Z'),
++        });
++        harness.expectState('2024-06-01T13:09:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-01T13:10:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++
++        harness.shutdownManager('2024-06-01T13:15:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t use up the next day’s parental controls limit while locked overnight', () => {
++        const harness = createParentalControlsHarness();
++        const midnightSecs = TestHarness.timeStrToSecs('2024-06-02T00:00:00Z');
++        const daySecs = 24 * 60 * 60;
++        harness.setEstimatedTimesCallback((nowSecs, recordedUsage) => {
++            // Only count today’s usage
++            const isNextDay = nowSecs >= midnightSecs;
++            const startOfTodaySecs = isNextDay ? midnightSecs : midnightSecs - daySecs;
++            const usageToday = recordedUsage
++                .filter(([, endSecs]) => endSecs > startOfTodaySecs)
++                .map(([startSecs, endSecs]) => [Math.max(startSecs, startOfTodaySecs), endSecs]);
++            const estimate = createMockTimerDaemon(90 * 60,
++                '2024-06-03T00:00:00Z', '2024-06-03T00:00:00Z')(nowSecs, usageToday);
++            estimate[3] = startOfTodaySecs + daySecs;
++            return estimate;
++        });
++        harness.initializeMockClock('2024-06-01T21:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The screen gets locked as a result of reaching the limit. The session
++        // never becomes idle.
++        harness.expectState('2024-06-01T22:30:01Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++        harness.addScreenShieldChangeEvent('2024-06-01T22:30:01Z', true, true);
++        harness.expectState('2024-06-01T23:59:59Z', timeLimitsManager, TimeLimitsState.LIMIT_REACHED);
++        harness.expectState('2024-06-02T00:00:01Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++        harness.expectState('2024-06-02T07:59:59Z', timeLimitsManager, TimeLimitsState.ACTIVE);
++
++        harness.addScreenShieldChangeEvent('2024-06-02T08:00:00Z', false, false);
++        harness.expectProperties('2024-06-02T08:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-02T09:30:00Z'),
++        });
++
++        harness.shutdownManager('2024-06-02T08:10:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t count usage when the screen shield is shown', () => {
++        const harness = new TestHarness({
++            'org.gnome.desktop.screen-time-limits': {
++                'history-enabled': true,
++                'daily-limit-enabled': true,
++                'daily-limit-seconds': 4 * 60 * 60,
++            },
++        });
++        harness.initializeMockClock('2024-06-01T10:00:00Z');
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        // The shield is never locked for users without a password.
++        harness.addScreenShieldChangeEvent('2024-06-01T11:00:00Z', true, false);
++        harness.expectProperties('2024-06-01T15:00:00Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': 0,
++        });
++        harness.addScreenShieldChangeEvent('2024-06-01T16:00:00Z', false, false);
++        harness.expectProperties('2024-06-01T16:00:01Z', timeLimitsManager, {
++            'state': TimeLimitsState.ACTIVE,
++            'dailyLimitTime': TestHarness.timeStrToSecs('2024-06-01T19:00:00Z'),
++        });
++
++        harness.shutdownManager('2024-06-01T16:10:00Z', timeLimitsManager);
++
++        harness.run();
++    });
++
++    it('doesn’t count usage if the screen is already locked on startup', () => {
++        const harness = createParentalControlsHarness();
++        harness.initializeMockClock('2024-06-01T09:00:00Z');
++        harness.setLoginUserDelay(7);
++        harness.setInitialScreenShieldState(true, true);
++        const timeLimitsManager = harness.createTimeLimitsManager();
++
++        harness.addScreenShieldChangeEvent('2024-06-01T09:10:00Z', false, false);
++        harness.addScreenShieldChangeEvent('2024-06-01T09:20:00Z', true, true);
++        harness.addAssertionEvent('2024-06-01T09:20:01Z', () => {
++            const startSecs = harness.recordedUsage.map(([start]) => start);
++            expect(Math.min(...startSecs))
++                .withContext('Start of recorded usage')
++                .toEqual(TestHarness.timeStrToSecs('2024-06-01T09:10:00Z'));
++        });
++
++        harness.shutdownManager('2024-06-01T09:30:00Z', timeLimitsManager);
++
++        harness.run();
++    });
+ });
+-- 
+2.56.1
+

@@ -23,7 +23,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | Signature policy | `/etc/containers/policy.json`, `registries.d/kidzite.yaml`, `/etc/pki/containers/kidzite.pub` | Laptop only accepts updates signed with the repo key |
 | kid-limits | `/usr/libexec/kid-limits`, `kid-limits.service`, `kid-limits.timer` | Fetches the screen-time policy from an external source every 60 s (see [kid-limits](#kid-limits)) |
 | fapolicyd | `/etc/fapolicyd/` | Optional [host app checks](#host-app-checks) for enrolled child accounts |
-| GNOME screen-time recovery | `build_files/gnome-screen-time-recovery.patch` | Preserves recorded usage after crashes and reboots without counting downtime (see [Screen-time recovery](#screen-time-recovery)) |
+| GNOME screen-time accounting | [`build_files/gnome-screen-time-patches/`](build_files/gnome-screen-time-patches/) | Refreshes stale estimates and excludes downtime and lock-screen time (see [Screen-time accounting](#screen-time-accounting)) |
 | BenBox branding | `build_files/build.sh`, `system_files/usr/share/benbox/` | OS shows up as **BenBox** everywhere; custom logo at boot and on the login screen (see below) |
 
 ## BenBox branding
@@ -105,46 +105,36 @@ Read the current limits via:
 sudo /usr/libexec/kid-limits get
 ```
 
-### Screen-time recovery
+### Screen-time accounting
 
-GNOME Shell saves its session transitions in
-`~/.local/share/gnome-shell/session-active-history.json`. An interrupted Shell
-can leave the history ending in `ACTIVE`. Without recovery, the next Shell
-instance can send malcontent a usage span that includes time between sessions.
+Kidzite applies three patches to GNOME Shell's `TimeLimitsManager`. The patches
+refresh estimates when the user's activity, clock, or limits change. Time spent
+with the screen shield shown does not count, even if logind reports the user as
+active.
 
-Kidzite patches GNOME Shell to checkpoint the current active interval every 30
-seconds while parental session limits are enabled. It treats the lock screen
-as inactive even if logind still reports the user as not idle. After any Shell
-restart, including a crash on the same boot, the new instance closes an
-unfinished span at its last valid checkpoint. If there is no checkpoint, it
-drops the unmatched start. It submits completed spans to malcontent before
-asking for the first limit estimate. This preserves recorded usage but cannot
-restore activity since the last checkpoint or remove an inflated span malcontent
-already stored.
+GNOME Shell measures parental-control usage separately from its wellbeing
+history. It checkpoints active usage at least every five minutes and keeps
+unacknowledged usage in `~/.local/share/gnome-shell/session-unrecorded-usage.json`
+for the next Shell process to submit. After a crash or power cut, Shell discards
+the unfinished interval from the wellbeing history so it does not count
+downtime. The patches do not remove usage already recorded by malcontent.
 
-The image build applies and tests the patch against the installed GNOME Shell.
-The systemd user unit loads the patched module before extensions start.
+The image build applies the patch series to the installed GNOME Shell module and
+runs regression checks. The systemd user unit loads the patched module before
+extensions start. To check a target version locally, run
+`just test-gnome-screen-time-recovery /path/to/unpatched/timeLimitsManager.js`.
 
 ### kid-screen-time extension
 
-`kid-screen-time@kidzite` (in `/usr/share/gnome-shell/extensions`, enabled and
-locked via the `kid` dconf database) shows the child how much screen time is
-left: a countdown in the top bar ("1:12 left", "Locked" once the limit is
-reached) and a menu with today's allowed hours, daily limit and any extra time
-from `state.json`.
+The `kid` dconf database enables and locks the `kid-screen-time@kidzite`
+extension. The extension shows a countdown in the top bar and warns the child
+at 15 and five minutes. Its menu reads today's allowed hours, daily limit, and
+extra time from `state.json`.
 
-To work around GNOME Shell issue
-[#9544](https://gitlab.gnome.org/GNOME/gnome-shell/-/issues/9544), the extension
-refreshes the screen-time estimate before GNOME marks the session active on
-resume. If GNOME's timer expires while the machine is awake but idle, the
-extension also refreshes the estimate before GNOME decides whether to lock.
-GNOME still enforces the daily allowance and bedtime. The workaround runs on
-the lock screen without showing the indicator or extra warnings.
+GNOME Shell enforces the daily allowance and allowed hours even if the
+extension is disabled.
 
 Maintenance recipes: `just i18n-pot`, `just i18n-update`, `just i18n-compile`
-
-If a GNOME update breaks the extension, GNOME turns it off and the child loses
-the display but the limits still apply.
 
 
 ## Post Bazzite install steps

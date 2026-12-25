@@ -29,8 +29,8 @@ if [[ $found != true ]]; then
     exit 1
 fi
 
-patch --batch --forward --fuzz=0 "$source_file" "$ctx/gnome-screen-time-recovery.patch"
-gjs -m "$ctx/test-gnome-screen-time-recovery.mjs" "$source_file"
+bash "$ctx/apply-gnome-screen-time-patches.sh" "$source_file"
+gjs -m "$ctx/test-gnome-screen-time.mjs" "$source_file"
 install -Dm0644 "$source_file" "$root$overlay"
 install -d "$unit_dir/org.gnome.Shell@.service.d"
 printf '[Service]\nEnvironment="G_RESOURCE_OVERLAYS=%s"\n' "$resource=$overlay" \
