@@ -481,6 +481,9 @@ test-extension:
     # Unit tests for the kid-screen-time extension logic (plain Node)
     node --test tests/kidLimitsCore.test.js
 
+    # Unit tests for the GDM matrix extension logic and metadata
+    node --test tests/matrixCore.test.js
+
     # Translations: every source in POTFILES.in must exist, po/de.po must cover
     # every msgid in the pot file, and the compiled catalog must exist
     test -f po/POTFILES.in

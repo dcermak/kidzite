@@ -24,7 +24,7 @@ Presented to the user as **BenBox** (see [BenBox branding](#benbox-branding)).
 | kid-limits | `/usr/libexec/kid-limits`, `kid-limits.service`, `kid-limits.timer` | Fetches the screen-time policy from an external source every 60 s (see [kid-limits](#kid-limits)) |
 | fapolicyd | `/etc/fapolicyd/` | Optional [host app checks](#host-app-checks) for enrolled child accounts |
 | GNOME screen-time accounting | [`build_files/gnome-screen-time-patches/`](build_files/gnome-screen-time-patches/) | Refreshes stale estimates and excludes downtime and lock-screen time (see [Screen-time accounting](#screen-time-accounting)) |
-| BenBox branding | `build_files/build.sh`, `system_files/usr/share/benbox/` | OS shows up as **BenBox** everywhere; custom logo at boot and on the login screen (see below) |
+| BenBox branding | `build_files/build.sh`, `system_files/usr/share/benbox/` | OS shows up as **BenBox** everywhere; custom logo at boot and animated Matrix rain on the login screen (see below) |
 
 ## BenBox branding
 
@@ -34,6 +34,11 @@ The image renames the OS to **BenBox** and ships pre-rendered PNG logos in
 - the Plymouth boot splash (`system_files/usr/share/plymouth/themes/benbox/`, based on the `spinner` theme)
 - the GDM login screen (`org.gnome.login-screen logo` via `/etc/dconf/db/gdm.d/99-benbox-logo`)
 - Settings > System > About (`LOGO=distributor-logo-benbox` in `os-release` + hicolor icon)
+
+The GDM login screen also gets an animated Matrix-style rain of half-width
+katakana behind the login dialog, from the GDM-only extension
+`benbox-matrix-gdm@kidzite` (enabled via `/etc/dconf/db/gdm.d/99-benbox-matrix`).
+It uses `google-noto-sans-mono-cjk-vf-fonts`, which the image installs.
 
 The name itself shows up in `/usr/lib/os-release` (`NAME`, `PRETTY_NAME`,
 `VARIANT`, `DEFAULT_HOSTNAME`), so GNOME About and the GRUB boot menu entries

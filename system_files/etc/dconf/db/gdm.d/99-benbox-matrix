@@ -1,0 +1,8 @@
+# Animated Matrix rain on the GDM login screen
+[org/gnome/shell]
+# Shell consults the enable list only when disable-user-extensions is false.
+# Leave that key writable so Shell can still disable extensions after a crash.
+disable-user-extensions=false
+allow-extension-installation=false
+enabled-extensions=['benbox-matrix-gdm@kidzite']
+disabled-extensions=@as []

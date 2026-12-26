@@ -29,10 +29,12 @@ cp -avf /ctx/system_files/. /
 #                          anyway in case the base image ever drops it
 #    emacs-nw           -> I want the editor I like
 #    fapolicyd          -> optional host app checks for enrolled accounts
+#    google-noto-sans-mono-cjk-vf-fonts -> half-width katakana for the GDM matrix extension
 dnf5 install -y \
     malcontent-tools \
     malcontent-control \
     gnome-shell-extension-dash-to-panel \
+    google-noto-sans-mono-cjk-vf-fonts \
     plymouth-theme-spinner \
     openssh-server \
     jq \
@@ -252,6 +254,7 @@ for file in \
     /usr/bin/kid-setup \
     /usr/libexec/kid-limits \
     /usr/share/gnome-shell/extensions/kid-screen-time@kidzite/*.js \
+    /usr/share/gnome-shell/extensions/benbox-matrix-gdm@kidzite/*.js \
     /usr/share/kidzite/gnome-shell/timeLimitsManager.js; do
     fapolicyd-cli --file add "$file" --trust-file kidzite
 done

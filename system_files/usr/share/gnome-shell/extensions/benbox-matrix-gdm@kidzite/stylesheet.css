@@ -1,0 +1,9 @@
+/* The greeter's screen shield normally paints an opaque background behind
+ * the login dialog. Let the matrix layer underneath show through instead. */
+#lockDialogGroup {
+  background-color: transparent;
+}
+
+.benbox-matrix-layer {
+  background-color: #000000;
+}

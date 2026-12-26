@@ -1,0 +1,8 @@
+{
+  "uuid": "benbox-matrix-gdm@kidzite",
+  "name": "BenBox Matrix Login",
+  "description": "Animated Matrix-style katakana rain on the GDM login screen.",
+  "shell-version": ["51"],
+  "session-modes": ["gdm"],
+  "url": "https://github.com/dcermak/kidzite"
+}
