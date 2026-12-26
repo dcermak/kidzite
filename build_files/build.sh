@@ -40,7 +40,8 @@ dnf5 install -y \
     glib2-devel \
     patch \
     fapolicyd \
-    fapolicyd-selinux
+    fapolicyd-selinux \
+    nvtop
 
 bash /ctx/install-gnome-screen-time-patches.sh /ctx
 
